@@ -62,3 +62,28 @@ sbatch scripts/cluster_smoke.sbatch
 脚本按 `turbine-surrogate/scripts/slurm_gpu_probe.sh` 的方式申请单节点单卡，默认加载 `conda-py31010/3.10.10`，设备为 `cuda:0`。计算节点上若存在 `$HOME/venvs/turbine-metax`，脚本默认复用该环境。可用 `MP_VENV=/path/to/venv sbatch scripts/cluster_smoke.sbatch`。也可用 `MP_MODULE`、`MP_PYTHON` 或 `MP_DEVICE` 覆盖相应默认值。`MP_PYTHON` 优先选择指定解释器。未选择虚拟环境时，脚本依次尝试模块提供的 `python` 和 `python3`，并记录实际解释器路径。
 
 数据默认从 `$HOME/Dataset/Data_TH` 读取，可用 `MP_DATA_ROOT` 覆盖。每个作业在 `runs/cluster_smoke/<job_id>/` 生成独立配置，执行预处理、一轮训练和留出工况推理。日志位于 `logs/mpgeo_smoke_<job_id>.out` 和 `logs/mpgeo_smoke_<job_id>.err`。验收时查看训练和验证损失是否有限，以及是否生成 `training/best.pt` 和 `prediction/ORI_case007.metrics.json`。
+
+## ORI 上的 GeoTransolver 对照实验
+
+从项目根目录提交。脚本默认读取同级 `$HOME/Projects/turbine-surrogate` 中的 portable PyTorch GeoTransolver。如果原项目位于其他目录，提交时设置 `MP_TURBINE_ROOT`。计算节点 Python 环境需要包含该 portable 后端依赖，如 `einops`。
+
+```bash
+cd "$HOME/Projects/multiphysics-geotransolver"
+git pull --ff-only
+mkdir -p logs
+sbatch scripts/cluster_ori_baseline.sbatch
+```
+
+单卡作业顺序训练三组模型，每组 25 轮。一次预处理为三组共享同一份节点采样，固定 seed=42、训练工况 case001–005、验证 case006、测试 case007，使用相同输入字段、结构分支、损失权重、优化器和验证选模规则。每域最多先均匀采样 8192 个节点，再在流体和传热域加入最多 1024 个匹配界面点。两种原型使用相同骨干宽度和层数；三组的参数量会单独记录。
+
+| 模式 | 流体和固体传热骨干 |
+|---|---|
+| `legacy_geo` | 两域各使用一个来自 turbine-surrogate 的 portable GeoTransolver，域间无界面 token |
+| `independent` | 分域 GALE 原型，关闭界面 token |
+| `interface` | 同一分域 GALE 原型，开启界面 token |
+
+三组均保留同样的界面温差损失和后接结构分支。比较 `legacy_geo` 与 `independent` 可以考察骨干差异；比较 `independent` 与 `interface` 可以考察界面交换的增量效果。结果为单 seed 的留出工况对照。
+
+输出在 `runs/ori_baseline/<job_id>/`，其中 `field_comparison.csv` 包含逐字段 MAE、RMSE、相对 L2、界面温差和采样固体温度峰值误差，`training_comparison.csv` 包含最佳验证轮次、参数量、优化步数、训练耗时和 CUDA 峰值已分配显存。原版骨干路径和两个仓库的提交记录在 `provenance.json`。日志为 `logs/mpgeo_ori_<job_id>.{out,err}`。
+
+历史 Rotor37 沐曦 GeoTransolver 400 轮实验的压力 RMSE 为 1666.6 Pa（见 turbine-surrogate 的 `reports/metax_long_20261112_analysis/REPORT.md`）。该历史实验使用不同数据、样本量和训练预算。ORI 上的排名使用本节三个模型的同口径结果。

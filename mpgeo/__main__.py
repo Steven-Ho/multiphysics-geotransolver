@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 import random
+from time import perf_counter
 
 import numpy as np
 import torch
@@ -74,11 +75,15 @@ def train(config):
     outputs = {domain: len(spec["fields"][domain]) for domain in DOMAINS}
     params = {"inputs": inputs, "outputs": outputs, **config["model"]}
     model = CoupledModel(**params).to(device)
+    trainable = sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
+    print(f"Trainable parameters: {trainable}", flush=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings["learning_rate"])
     rng = random.Random(config["seed"])
     run = Path(settings["output"])
     run.mkdir(parents=True, exist_ok=True)
     best = float("inf")
+    best_epoch = None
+    started = perf_counter()
     history = []
     for epoch in range(1, settings["epochs"] + 1):
         losses = {}
@@ -105,11 +110,19 @@ def train(config):
         print(history[-1], flush=True)
         if losses["val"] < best:
             best = losses["val"]
+            best_epoch = epoch
             temporary = run / "best.tmp.pt"
             torch.save(dict(model=model.state_dict(), params=params, stats=stats,
                             schema=spec, config=config, epoch=epoch), temporary)
             temporary.replace(run / "best.pt")
         write_json(run / "history.json", history)
+    write_json(run / "summary.json", dict(
+        trainable_parameters=trainable, best_epoch=best_epoch, best_validation_loss=best,
+        optimizer_steps=len(data["train"]) * settings["epochs"],
+        training_wall_seconds=perf_counter() - started,
+        peak_allocated_bytes=torch.cuda.max_memory_allocated(device)
+        if torch.device(device).type == "cuda" else None,
+    ))
 
 
 @torch.inference_mode()

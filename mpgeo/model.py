@@ -103,37 +103,51 @@ class Interface(nn.Module):
 
 
 class CoupledModel(nn.Module):
-    def __init__(self, inputs, outputs, *, width, heads, slices, depth, coupling="interface"):
+    def __init__(self, inputs, outputs, *, width, heads, slices, depth, coupling="interface",
+                 legacy_root=None, global_dim=None):
         super().__init__()
-        if coupling not in {"interface", "independent"} or depth < 1:
+        if coupling not in {"interface", "independent", "legacy_geo"} or depth < 1:
             raise ValueError("Expected positive depth and a supported coupling mode")
         self.coupling = coupling
-        self.fluid = Domain(inputs["fluid"], outputs["fluid"], width, heads, slices["fluid"], depth)
-        self.thermal = Domain(inputs["thermal"], outputs["thermal"], width, heads, slices["thermal"], depth)
+        if coupling == "legacy_geo":
+            from .legacy_geo import LegacyGeoDomain
+            if not legacy_root or not global_dim:
+                raise ValueError("The legacy GeoTransolver baseline needs a source root and global feature count")
+            options = dict(root=legacy_root, global_dim=global_dim, width=width, heads=heads, depth=depth)
+            self.fluid = LegacyGeoDomain(inputs["fluid"], outputs["fluid"], slices=slices["fluid"], **options)
+            self.thermal = LegacyGeoDomain(inputs["thermal"], outputs["thermal"], slices=slices["thermal"], **options)
+        else:
+            self.fluid = Domain(inputs["fluid"], outputs["fluid"], width, heads, slices["fluid"], depth)
+            self.thermal = Domain(inputs["thermal"], outputs["thermal"], width, heads, slices["thermal"], depth)
         self.structural = Domain(inputs["structural"] + 6, outputs["structural"],
                                  width, heads, slices["structural"], depth)
         if coupling == "interface":
             self.interface = nn.ModuleList(Interface(width, heads, slices["interface"]) for _ in range(depth))
             self.flux = nn.Linear(width, 1)
 
-    def forward(self, batch):
+    def forward_upstream(self, batch):
         x = batch["x"]
+        if self.coupling == "legacy_geo":
+            return {"fluid": self.fluid(x["fluid"]), "thermal": self.thermal(x["thermal"])}, None
         measure = batch["measure"]
         f, cf = self.fluid.encode(x["fluid"], measure["fluid"])
         t, ct = self.thermal.encode(x["thermal"], measure["thermal"])
         state = None
         pair = batch["pair"]
-        area = batch["area"]
         for index, (fluid, thermal) in enumerate(zip(self.fluid.blocks, self.thermal.blocks)):
             zf, wf = fluid.encode(f, cf, measure["fluid"])
             zt, wt = thermal.encode(t, ct, measure["thermal"])
             if self.coupling == "interface" and len(pair[0]):
                 zf, zt, state = self.interface[index](
-                    f, t, pair, batch["interface_geometry"], zf, zt, state, area
+                    f, t, pair, batch["interface_geometry"], zf, zt, state, batch["area"]
                 )
             f = fluid.decode(f, zf, wf)
             t = thermal.decode(t, zt, wt)
-        prediction = {"fluid": self.fluid.output(f), "thermal": self.thermal.output(t)}
+        return {"fluid": self.fluid.output(f), "thermal": self.thermal.output(t)}, state
+
+    def forward(self, batch):
+        x, measure, area = batch["x"], batch["measure"], batch["area"]
+        prediction, state = self.forward_upstream(batch)
         indices, weights = batch["temperature_map"]
         mapped = transfer(prediction["thermal"][:, :1], indices, weights)
         prediction["mapped_temperature"] = mapped

@@ -55,9 +55,17 @@ project_dir="${MP_PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$HOME/Projects/multiphysics-g
 data_root="${MP_DATA_ROOT:-$HOME/Dataset/Data_TH}"
 device="${MP_DEVICE:-cuda:0}"
 job_id="${SLURM_JOB_ID:-local-$$}"
+cd "$project_dir"
+if [[ "${1:-}" == --ori-baseline ]]; then
+  exec "$python_bin" scripts/run_ori_baseline.py \
+    --data "$data_root" --output "${MP_RUN_DIR:-runs/ori_baseline/$job_id}" \
+    --turbine-root "${MP_TURBINE_ROOT:-$HOME/Projects/turbine-surrogate}" \
+    --device "$device" --cpus "${SLURM_CPUS_PER_TASK:-4}" \
+    --epochs "${MP_EPOCHS:-25}" --nodes "${MP_SAMPLE_NODES:-8192}" \
+    --interface-nodes "${MP_INTERFACE_NODES:-1024}"
+fi
 run_dir="${MP_RUN_DIR:-runs/cluster_smoke/$job_id}"
 
-cd "$project_dir"
 mkdir -p "$run_dir"
 config="$run_dir/config.yaml"
 

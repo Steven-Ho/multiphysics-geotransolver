@@ -155,8 +155,17 @@ def metrics(prediction, batch, stats, spec):
                 denominator = (weight * magnitude.square()).sum().sqrt().item()
                 report[f"{domain}/{field}"] = {
                     "mae": (err.abs().dot(weight) / weight.sum()).item(),
+                    "rmse": ((weight * err.square()).sum() / weight.sum()).sqrt().item(),
                     "relative_l2": (weight * err.square()).sum().sqrt().item() / denominator if denominator else None,
                 }
+    thermal = batch["labels"]["thermal"]
+    if thermal is not None:
+        valid = torch.isfinite(thermal[:, 0])
+        if valid.any():
+            predicted_peak = unscale(prediction, stats, "thermal")[valid, 0].max()
+            report["thermal_peak_temperature_error_K"] = (
+                predicted_peak - thermal[valid, 0].max()
+            ).abs().item()
     f, t = batch["pair"]
     if len(f):
         delta = unscale(prediction, stats, "fluid")[f, 4] - unscale(prediction, stats, "thermal")[t, 0]
