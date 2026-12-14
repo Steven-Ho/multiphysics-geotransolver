@@ -1,12 +1,31 @@
-#!/usr/bin/env bash
+#!/bin/bash
 #SBATCH --job-name=mpgeo-smoke
+#SBATCH --nodes=1
 #SBATCH --ntasks=1
+#SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
+#SBATCH --mem=16G
 #SBATCH --time=00:30:00
+#SBATCH --get-user-env
+#SBATCH --output=logs/mpgeo_smoke_%j.out
+#SBATCH --error=logs/mpgeo_smoke_%j.err
 
-set -euo pipefail
+set -eo pipefail
 
-project_dir="${MP_PROJECT_DIR:-$HOME/Projects/multiphysics-geotransolver}"
+if [[ -n "${SLURM_JOB_ID:-}" ]]; then
+  module purge
+  module load "${MP_MODULE:-conda-py31010/3.10.10}"
+fi
+if [[ -n "${MP_VENV:-}" ]]; then
+  source "$MP_VENV/bin/activate"
+fi
+set -u
+
+export PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
+export MKL_NUM_THREADS="$OMP_NUM_THREADS"
+
+project_dir="${MP_PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$HOME/Projects/multiphysics-geotransolver}}"
 data_root="${MP_DATA_ROOT:-$HOME/Dataset/Data_TH}"
 python_bin="${MP_PYTHON:-python}"
 device="${MP_DEVICE:-cuda:0}"

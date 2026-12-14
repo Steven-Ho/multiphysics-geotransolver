@@ -5,3 +5,4 @@ runs/
 *.pyc
 
 slurm-*.out
+logs/

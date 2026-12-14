@@ -50,14 +50,15 @@ python -m unittest discover -s tests -v
 
 ## Slurm 集群冒烟测试
 
-在本机开发、提交并推送。集群端从项目目录拉取代码，激活与集群加速卡适配的 PyTorch 环境，再通过 Slurm 提交作业。
+在本机开发、提交并推送。集群端从项目根目录拉取代码，创建日志目录后直接提交。
 
 ```bash
 cd "$HOME/Projects/multiphysics-geotransolver"
 git pull --ff-only
-MP_DEVICE=cuda:0 sbatch --partition=YOUR_PARTITION --gres=gpu:1 scripts/cluster_smoke.sbatch
+mkdir -p logs
+sbatch scripts/cluster_smoke.sbatch
 ```
 
-将示例分区和 `--gres` 替换成站点的实际资源参数。若当前 PyTorch 环境通过独立设备命名空间暴露加速卡，请将 `MP_DEVICE` 改为该环境的设备字符串。`MP_PYTHON` 可指定计算节点上已装好依赖的解释器绝对路径。CPU 排查可提交 `MP_DEVICE=cpu sbatch scripts/cluster_smoke.sbatch`，按站点要求指定 CPU 分区。
+脚本按 `turbine-surrogate/scripts/slurm_gpu_probe.sh` 的方式申请单节点单卡，默认加载 `conda-py31010/3.10.10`，设备为 `cuda:0`。若依赖已装在集群虚拟环境中，可用 `MP_VENV=/path/to/venv sbatch scripts/cluster_smoke.sbatch`。也可用 `MP_MODULE`、`MP_PYTHON` 或 `MP_DEVICE` 覆盖相应默认值。
 
-脚本默认从 `$HOME/Dataset/Data_TH` 读数据。可通过 `MP_DATA_ROOT` 和 `MP_PROJECT_DIR` 覆盖数据和项目路径。每个作业将生成独立的 `runs/cluster_smoke/<job_id>/config.yaml`，运行预处理、一轮训练和留出工况推理。Slurm 日志默认写到提交目录的 `slurm-<job_id>.out`。训练与验证损失应为有限值，并产生 `training/best.pt` 和 `prediction/ORI_case007.metrics.json`。
+数据默认从 `$HOME/Dataset/Data_TH` 读取，可用 `MP_DATA_ROOT` 覆盖。每个作业在 `runs/cluster_smoke/<job_id>/` 生成独立配置，执行预处理、一轮训练和留出工况推理。日志位于 `logs/mpgeo_smoke_<job_id>.out` 和 `logs/mpgeo_smoke_<job_id>.err`。验收时查看训练和验证损失是否有限，以及是否生成 `training/best.pt` 和 `prediction/ORI_case007.metrics.json`。
