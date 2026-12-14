@@ -1,6 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=mpgeo-smoke
 #SBATCH --nodes=1
+#SBATCH --exclusive
 #SBATCH --ntasks=1
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4

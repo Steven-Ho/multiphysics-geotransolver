@@ -50,6 +50,8 @@ python -m unittest discover -s tests -v
 
 ## Slurm 集群冒烟测试
 
+所有包含训练的 Slurm 作业都使用节点独占模式，在脚本头部声明 `#SBATCH --exclusive`。新增训练脚本时也在 Slurm 指令中声明该选项。
+
 在本机开发、提交并推送。集群端从项目根目录拉取代码，创建日志目录后直接提交。
 
 ```bash
