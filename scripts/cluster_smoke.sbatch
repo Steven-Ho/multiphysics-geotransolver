@@ -16,10 +16,36 @@ if [[ -n "${SLURM_JOB_ID:-}" ]]; then
   module purge
   module load "${MP_MODULE:-conda-py31010/3.10.10}"
 fi
-if [[ -n "${MP_VENV:-}" ]]; then
-  source "$MP_VENV/bin/activate"
+venv="${MP_VENV:-}"
+if [[ -z "$venv" && -n "${SLURM_JOB_ID:-}" && -z "${MP_PYTHON:-}" ]]; then
+  turbine_venv="${TURBINE_VENV:-$HOME/venvs/turbine-metax}"
+  if [[ -x "$turbine_venv/bin/python" ]]; then
+    venv="$turbine_venv"
+  fi
+fi
+if [[ -n "$venv" ]]; then
+  if [[ ! -r "$venv/bin/activate" || ! -x "$venv/bin/python" ]]; then
+    echo "Invalid Python virtual environment: $venv. Set MP_VENV to the environment directory." >&2
+    exit 2
+  fi
+  source "$venv/bin/activate"
 fi
 set -u
+
+if [[ -n "${MP_PYTHON:-}" ]]; then
+  python_command="$MP_PYTHON"
+elif [[ -n "$venv" ]]; then
+  python_command="$venv/bin/python"
+elif command -v python >/dev/null 2>&1; then
+  python_command=python
+else
+  python_command=python3
+fi
+if ! python_bin="$(command -v "$python_command")"; then
+  echo "Python interpreter '$python_command' not found. Set MP_VENV or MP_PYTHON to the cluster PyTorch environment." >&2
+  exit 2
+fi
+printf 'Python executable: %s\n' "$python_bin"
 
 export PYTHONUNBUFFERED=1
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
@@ -27,7 +53,6 @@ export MKL_NUM_THREADS="$OMP_NUM_THREADS"
 
 project_dir="${MP_PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$HOME/Projects/multiphysics-geotransolver}}"
 data_root="${MP_DATA_ROOT:-$HOME/Dataset/Data_TH}"
-python_bin="${MP_PYTHON:-python}"
 device="${MP_DEVICE:-cuda:0}"
 job_id="${SLURM_JOB_ID:-local-$$}"
 run_dir="${MP_RUN_DIR:-runs/cluster_smoke/$job_id}"

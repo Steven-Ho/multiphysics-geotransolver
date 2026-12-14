@@ -59,6 +59,6 @@ mkdir -p logs
 sbatch scripts/cluster_smoke.sbatch
 ```
 
-脚本按 `turbine-surrogate/scripts/slurm_gpu_probe.sh` 的方式申请单节点单卡，默认加载 `conda-py31010/3.10.10`，设备为 `cuda:0`。若依赖已装在集群虚拟环境中，可用 `MP_VENV=/path/to/venv sbatch scripts/cluster_smoke.sbatch`。也可用 `MP_MODULE`、`MP_PYTHON` 或 `MP_DEVICE` 覆盖相应默认值。
+脚本按 `turbine-surrogate/scripts/slurm_gpu_probe.sh` 的方式申请单节点单卡，默认加载 `conda-py31010/3.10.10`，设备为 `cuda:0`。计算节点上若存在 `$HOME/venvs/turbine-metax`，脚本默认复用该环境。可用 `MP_VENV=/path/to/venv sbatch scripts/cluster_smoke.sbatch`。也可用 `MP_MODULE`、`MP_PYTHON` 或 `MP_DEVICE` 覆盖相应默认值。`MP_PYTHON` 优先选择指定解释器。未选择虚拟环境时，脚本依次尝试模块提供的 `python` 和 `python3`，并记录实际解释器路径。
 
 数据默认从 `$HOME/Dataset/Data_TH` 读取，可用 `MP_DATA_ROOT` 覆盖。每个作业在 `runs/cluster_smoke/<job_id>/` 生成独立配置，执行预处理、一轮训练和留出工况推理。日志位于 `logs/mpgeo_smoke_<job_id>.out` 和 `logs/mpgeo_smoke_<job_id>.err`。验收时查看训练和验证损失是否有限，以及是否生成 `training/best.pt` 和 `prediction/ORI_case007.metrics.json`。
