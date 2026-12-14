@@ -2,6 +2,7 @@
 import numpy as np
 import torch
 
+from . import parallel
 from .data_th import DOMAINS
 
 
@@ -37,19 +38,22 @@ def load(path, spec, stats, device):
         conditions = floating(case["conditions"]) / floating(spec["condition_scales"])
         if conditions.ndim != 1 or not torch.isfinite(conditions).all():
             raise ValueError(f"{path}: invalid conditions")
+        fluid_xyz = case["fluid_xyz"]
+        fluid_shard = parallel.shard(len(fluid_xyz))
         for domain in DOMAINS:
-            xyz[domain] = floating(case[f"{domain}_xyz"])
+            rows = fluid_shard if domain == "fluid" else slice(None)
+            xyz[domain] = floating(fluid_xyz[rows] if domain == "fluid" else case[f"{domain}_xyz"])
             coordinates = (xyz[domain] - floating(spec["origin"])) / spec["length_scale"]
-            features = floating(case[f"{domain}_features"])
+            features = floating(case[f"{domain}_features"][rows])
             x[domain] = torch.cat((coordinates, features, conditions.expand(len(features), -1)), dim=1)
             if not len(features) or not torch.isfinite(x[domain]).all():
                 raise ValueError(f"{path}: invalid {domain} features")
             label_key = f"{domain}_y"
-            labels[domain] = floating(case[label_key]) if label_key in case else None
+            labels[domain] = floating(case[label_key][rows]) if label_key in case else None
             if label_key in case and labels[domain].shape != (len(features), len(spec["fields"][domain])):
                 raise ValueError(f"{path}: unexpected {domain} label shape")
             key = f"{domain}_measure"
-            measure[domain] = floating(case[key]) if key in case else None
+            measure[domain] = floating(case[key][rows]) if key in case else None
             if measure[domain] is not None and (
                 measure[domain].shape != (len(features),)
                 or not torch.isfinite(measure[domain]).all() or (measure[domain] <= 0).any()
@@ -60,7 +64,7 @@ def load(path, spec, stats, device):
         if pair[0].ndim != 1 or pair[0].shape != pair[1].shape:
             raise ValueError(f"{path}: invalid interface pair")
         for ids, domain in zip(pair, DOMAINS):
-            if (ids < 0).any() or (ids >= len(x[domain])).any():
+            if (ids < 0).any() or (ids >= (len(fluid_xyz) if domain == "fluid" else len(x[domain]))).any():
                 raise ValueError(f"{path}: interface indices out of range")
         area = floating(case["interface_area"]) if "interface_area" in case else None
         normals = floating(case["interface_normal"]) if "interface_normal" in case else x["fluid"].new_zeros((len(pair[0]), 3))
@@ -68,7 +72,8 @@ def load(path, spec, stats, device):
             raise ValueError(f"{path}: invalid interface normals")
         if area is not None and (area.shape != pair[0].shape or not torch.isfinite(area).all() or (area <= 0).any()):
             raise ValueError(f"{path}: invalid interface areas")
-        geometry = torch.cat((x["fluid"][pair[0], :3], normals,
+        interface_xyz = (floating(fluid_xyz[case["interface_f"]]) - floating(spec["origin"])) / spec["length_scale"]
+        geometry = torch.cat((interface_xyz, normals,
                               (area / spec["length_scale"]**2 if area is not None
                                else normals.new_zeros(len(normals)))[:, None]), dim=1)
         indices = index(case["temperature_indices"])
@@ -84,7 +89,7 @@ def load(path, spec, stats, device):
             source, target = (index(case[f"pressure_{key}"]) for key in ("source", "target"))
             coefficients = floating(case["pressure_coefficients"])
             if (source.ndim != 1 or source.shape != target.shape or coefficients.shape != (len(source), 3)
-                    or (source < 0).any() or (source >= len(x["fluid"])).any()
+                    or (source < 0).any() or (source >= len(fluid_xyz)).any()
                     or (target < 0).any() or (target >= len(x["structural"])).any()
                     or not torch.isfinite(coefficients).all()):
                 raise ValueError(f"{path}: invalid pressure-to-force operator")
@@ -92,7 +97,7 @@ def load(path, spec, stats, device):
         flux = floating(case["interface_heat_flux"]) if "interface_heat_flux" in case else None
         if flux is not None and (area is None or flux.shape != (len(area), 1)):
             raise ValueError(f"{path}: invalid heat flux labels")
-    return dict(x=x, labels=labels, measure=measure, pair=pair, area=area, interface_geometry=geometry,
+    return dict(x=x, fluid_shard=fluid_shard, fluid_size=len(fluid_xyz), labels=labels, measure=measure, pair=pair, area=area, interface_geometry=geometry,
                 temperature_map=(indices, weights), pressure_map=pressure, flux_labels=flux,
                 pressure_mean=stats["fluid"]["mean"][3], pressure_scale=stats["fluid"]["std"][3],
                 flux_scale=spec.get("flux_scale", 1), force_scale=spec.get("force_scale", 1))
@@ -114,13 +119,19 @@ def objective(prediction, batch, stats, spec, options):
         normalized = (torch.where(valid, target, 0) - y.new_tensor(stats[domain]["mean"])) / scale
         weights = valid if batch["measure"][domain] is None else valid * batch["measure"][domain][:, None]
         count = weights.sum(dim=0)
+        error = (weights * (y - normalized).square()).sum(dim=0)
+        if domain == "fluid" and parallel.active():
+            counts_and_errors = parallel.sum_replicated(torch.stack((count.to(error.dtype), error)))
+            count, error = counts_and_errors
         active = count > 0
         if active.any():
-            mse = (weights * (y - normalized).square()).sum(dim=0)[active] / count[active]
-            losses.append(options.get(domain, 1) * mse.mean())
+            losses.append(options.get(domain, 1) * (error[active] / count[active]).mean())
     f, t = batch["pair"]
     if len(f) and options.get("interface_temperature", 0):
-        difference = (unscale(prediction, stats, "fluid")[f, 4] -
+        fluid_temperature = parallel.take_fluid(
+            unscale(prediction, stats, "fluid")[:, 4:5], f, batch.get("fluid_shard")
+        )[:, 0]
+        difference = (fluid_temperature -
                       unscale(prediction, stats, "thermal")[t, 0]) / spec["temperature_scale"]
         area = batch["area"]
         discrepancy = difference.square()

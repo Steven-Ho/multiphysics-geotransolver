@@ -48,7 +48,7 @@ fi
 printf 'Python executable: %s\n' "$python_bin"
 
 export PYTHONUNBUFFERED=1
-export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
+export OMP_NUM_THREADS="${MP_THREADS_PER_RANK:-${SLURM_CPUS_PER_TASK:-4}}"
 export MKL_NUM_THREADS="$OMP_NUM_THREADS"
 
 project_dir="${MP_PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$HOME/Projects/multiphysics-geotransolver}}"
@@ -61,7 +61,7 @@ if [[ "${1:-}" == --ori-baseline ]]; then
   exec "$python_bin" scripts/run_ori_baseline.py \
     --data "$data_root" --output "${MP_RUN_DIR:-runs/ori_baseline/$job_id}" \
     --turbine-root "${MP_TURBINE_ROOT:-$HOME/Projects/turbine-surrogate}" \
-    --device "$device" --cpus "${SLURM_CPUS_PER_TASK:-4}" \
+    --device "$device" --cpus "$OMP_NUM_THREADS" \
     --epochs "${MP_EPOCHS:-25}" --nodes "${MP_SAMPLE_NODES:-8192}" \
     --interface-nodes "${MP_INTERFACE_NODES:-1024}" "$@"
 fi

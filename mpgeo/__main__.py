@@ -7,8 +7,10 @@ from time import perf_counter
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import yaml
 
+from . import parallel
 from .case import fit_stats, load, metrics, objective, unscale
 from .data_th import DOMAINS, convert, discover
 from .model import CoupledModel
@@ -68,7 +70,11 @@ def train(config):
     settings = config["training"]
     if not data["train"] or not data["val"] or settings["epochs"] < 1:
         raise ValueError("Training requires train and validation cases and a positive epoch count")
-    stats = fit_stats(data["train"], spec["fields"])
+    stats = fit_stats(data["train"], spec["fields"]) if parallel.primary() else None
+    if parallel.active():
+        objects = [stats]
+        dist.broadcast_object_list(objects, src=0)
+        stats = objects[0]
     device = settings["device"]
     example = load(data["train"][0], spec, stats, device)
     inputs = {domain: example["x"][domain].shape[1] for domain in DOMAINS}
@@ -76,7 +82,9 @@ def train(config):
     params = {"inputs": inputs, "outputs": outputs, **config["model"]}
     model = CoupledModel(**params).to(device)
     trainable = sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
-    print(f"Trainable parameters: {trainable}", flush=True)
+    del example
+    if parallel.primary():
+        print(f"Trainable parameters: {trainable}; fluid ranks: {parallel.size()}", flush=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings["learning_rate"])
     rng = random.Random(config["seed"])
     run = Path(settings["output"])
@@ -102,11 +110,14 @@ def train(config):
                         raise ValueError(f"Nonfinite objective for {path}")
                     if training:
                         optimizer.zero_grad(set_to_none=True)
-                        loss.backward()
+                        (loss / parallel.size()).backward()
+                        parallel.synchronize_gradients(model)
                         optimizer.step()
                     values.append(loss.item())
             losses[phase] = float(np.mean(values))
         history.append(dict(epoch=epoch, **losses))
+        if not parallel.primary():
+            continue
         print(history[-1], flush=True)
         if losses["val"] < best:
             best = losses["val"]
@@ -116,16 +127,18 @@ def train(config):
                             schema=spec, config=config, epoch=epoch), temporary)
             temporary.replace(run / "best.pt")
         write_json(run / "history.json", history)
+    peak = parallel.max_allocated(device)
+    if not parallel.primary():
+        return
     write_json(run / "summary.json", dict(
         trainable_parameters=trainable, best_epoch=best_epoch, best_validation_loss=best,
         optimizer_steps=len(data["train"]) * settings["epochs"],
         training_wall_seconds=perf_counter() - started,
-        peak_allocated_bytes=torch.cuda.max_memory_allocated(device)
-        if torch.device(device).type == "cuda" else None,
+        fluid_domain_ranks=parallel.size(), peak_allocated_bytes=peak,
     ))
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def predict(config):
     options = config["inference"]
     device = options["device"]
@@ -138,7 +151,17 @@ def predict(config):
     for path in groups:
         batch = load(path, spec, stats, device)
         predicted = model(batch)
+        if parallel.active():
+            predicted["fluid"] = parallel.gather_fluid(predicted["fluid"], batch["fluid_size"])
+            if not parallel.primary():
+                continue
         with np.load(path) as case:
+            if parallel.active():
+                for name, field in (("labels", "fluid_y"), ("measure", "fluid_measure")):
+                    batch[name]["fluid"] = (
+                        torch.as_tensor(case[field], device=device, dtype=torch.float32)
+                        if field in case else None
+                    )
             arrays = {key: case[key] for key in case.files if key.endswith(("_xyz", "_id"))}
             for key in ("temperature_distance", "interface_f", "interface_t", "interface_area", "interface_candidate_coverage"):
                 if key in case:
@@ -159,7 +182,8 @@ def predict(config):
         report = metrics(predicted, batch, stats, spec)
         write_json(output / f"{path.stem}.metrics.json", report)
         print(path.stem, "coverage", report["temperature_map_coverage"], flush=True)
-    write_json(output / "schema.json", spec)
+    if parallel.primary():
+        write_json(output / "schema.json", spec)
 
 
 def main():
@@ -176,7 +200,10 @@ def main():
     else:
         torch.manual_seed(config["seed"])
         torch.set_num_threads(config.get("cpu_threads", 4))
-        {"train": train, "predict": predict}[args.command](config)
+        section = "training" if args.command == "train" else "inference"
+        with parallel.runtime(config[section]["device"]) as device:
+            config[section]["device"] = device
+            {"train": train, "predict": predict}[args.command](config)
 
 
 if __name__ == "__main__":

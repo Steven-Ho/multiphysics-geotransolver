@@ -96,3 +96,36 @@ sbatch scripts/cluster_ori_full_probe.sbatch
 ```
 
 探针逐工况核验完整的原生流体节点 ID（1 至 4,911,626），用 `case001` 做一次全参数更新，用 `case006` 做一次全流体域验证。固体传热和结构仍分别采样 8192 点，传热域额外保留最多 1024 个配对界面点，历史训练只有流体域。结果位于 `runs/ori_full_probe/<job_id>/`，成功后 `interface/training/summary.json` 包含峰值 CUDA 已分配显存。当前模型使用单进程、单设备。若容量不足，后续需实现分块重计算或流体域并行，再运行正式的同网格实验。
+
+## ORI 单节点 8 卡域并行与参数量对照
+
+用 8 个进程在同一个作业中训练**单个模型**，随后切换到下一组配置。流体原生网格沿节点顺序分片，每张卡处理一片。每个流体 Slicing 层在卡间汇总权重分母和加权特征分子，再更新共享 token；界面只交换配对位置的流体隐状态。传热与结构采样域在每张卡上复制。全域损失每工况仍做一次优化器更新，预测按原生流体节点顺序重组。
+
+```bash
+cd "$HOME/Projects/multiphysics-geotransolver"
+git pull --ff-only
+mkdir -p logs
+sbatch scripts/cluster_ori_domain_8gpu.sbatch --capacity-probe
+```
+
+容量探针通过后提交正式 25 轮对照：
+
+```bash
+sbatch scripts/cluster_ori_domain_8gpu.sbatch
+```
+
+脚本默认加载集群已有的 PyTorch 环境，为两组保留原有 ORI 切分和全流体网格。`MP_EPOCHS` 可覆盖正式训练轮数。每个作业单独写入 `runs/ori_domain_8gpu/<作业号>/`。训练汇总记录流体域进程数以及各卡中最大的 CUDA 峰值已分配显存。正式作业还会输出原有的流场误差和背压响应表。
+
+| 模型 | 隐藏宽度 | 层数 | 可训练参数 |
+|---|---:|---:|---:|
+| 历史 ORI GeoTransolver base | 128 | 4 | 800,233 |
+| `independent` | 76 | 3 | 824,614 |
+| `interface` | 60 | 3 | 801,993 |
+
+新两组通过调整隐藏宽度接近历史参数预算。由于宽度不同，这组比较衡量接近参数预算下两个配置的表现；相同宽度的纯耦合开关消融使用之前的配置。
+
+本地数值验证可运行：
+
+```bash
+PYTHONPATH="$PWD" python -m torch.distributed.run --standalone --nproc-per-node=2 tests/domain_parallel_parity.py
+```

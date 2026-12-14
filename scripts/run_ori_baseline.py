@@ -14,12 +14,19 @@ from ori_flow_reference import evaluate_flow
 
 MODES = ("independent", "interface")
 ORI_FLUID_NODES = 4_911_626
+MATCHED_MODELS = {
+    "independent": dict(width=76, depth=3),
+    "interface": dict(width=60, depth=3),
+}
 
 
-def invoke(command, config, path):
+def invoke(command, config, path, ranks=1):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(config, sort_keys=False))
-    subprocess.run([sys.executable, "-m", "mpgeo", command, "--config", str(path)], check=True)
+    launch = [sys.executable, "-m"]
+    if ranks > 1:
+        launch += ["torch.distributed.run", "--standalone", f"--nproc-per-node={ranks}", "--module"]
+    subprocess.run([*launch, "mpgeo", command, "--config", str(path)], check=True)
 
 
 def write_table(path, rows):
@@ -40,6 +47,8 @@ def run(args):
     root = args.output.resolve()
     config = yaml.safe_load(Path("configs/data_th_ori.yaml").read_text())
     legacy = args.turbine_root.resolve()
+    if args.ranks < 1 or (args.ranks > 1 and args.include_legacy):
+        raise SystemExit("Use a positive rank count; run legacy GeoTransolver through its original domain-parallel driver.")
     if args.capacity_probe and args.include_legacy:
         raise SystemExit("The capacity probe runs the interface model only.")
     modes = ("interface",) if args.capacity_probe else MODES
@@ -64,6 +73,7 @@ def run(args):
         torch=torch.__version__, device=args.device, seed=config["seed"],
         multiphysics_commit=revision(Path.cwd()), turbine_commit=revision(legacy) if args.include_legacy else None,
         turbine_root=str(legacy), epochs=epochs, modes=modes, capacity_probe=args.capacity_probe,
+        fluid_domain_ranks=args.ranks, matched_capacity=args.match_capacity,
     ), indent=2) + "\n")
     invoke("prepare", config, root / "prepare.yaml")
 
@@ -91,6 +101,8 @@ def run(args):
         trial = deepcopy(config)
         trial_root = root / mode
         trial["model"]["coupling"] = mode
+        if args.match_capacity and mode in MATCHED_MODELS:
+            trial["model"].update(MATCHED_MODELS[mode])
         if mode == "legacy_geo":
             trial["model"].update(
                 legacy_root=str(legacy), global_dim=len(config["schema"]["condition_scales"])
@@ -103,7 +115,7 @@ def run(args):
             output=str(trial_root / "prediction"),
         )
         path = trial_root / "config.yaml"
-        invoke("train", trial, path)
+        invoke("train", trial, path, args.ranks)
         if args.capacity_probe:
             print(f"Capacity probe complete: {trial_root / 'training/summary.json'}", flush=True)
             return
@@ -112,7 +124,7 @@ def run(args):
         eval_config["inference"]["cases"] = [
             str(prepared / f"ORI_case{number:03}.npz") for number in (1, 2, 5, 6, 7)
         ]
-        invoke("predict", eval_config, trial_root / "evaluate.yaml")
+        invoke("predict", eval_config, trial_root / "evaluate.yaml", args.ranks)
         model_flow, model_response = evaluate_flow(prepared, trial_root / "prediction")
         flow.extend(dict(model=mode, **entry) for entry in model_flow)
         response.extend(dict(model=mode, **entry) for entry in model_response)
@@ -141,6 +153,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--turbine-root", type=Path, required=True)
     parser.add_argument("--include-legacy", action="store_true")
+    parser.add_argument("--ranks", type=int, default=1)
+    parser.add_argument("--match-capacity", action="store_true")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--cpus", type=int, default=4)
     parser.add_argument("--epochs", type=int, default=25)

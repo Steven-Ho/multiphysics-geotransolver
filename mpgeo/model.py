@@ -2,6 +2,8 @@
 import torch
 from torch import nn
 
+from . import parallel
+
 
 def transfer(values, indices, weights):
     """Interpolate fields with a fixed sparse stencil, preserving value gradients."""
@@ -18,10 +20,16 @@ class Slicing(nn.Module):
         self.assignment = nn.Linear(width, slices)
         self.values = nn.Linear(width, width)
 
-    def forward(self, x, measure=None):
+    def forward(self, x, measure=None, sharded=False):
         weights = self.assignment(x).softmax(dim=-1)
         aggregate = weights if measure is None else measure[:, None] * weights
-        aggregate = aggregate / aggregate.sum(dim=0).clamp_min(1e-12)
+        mass = aggregate.sum(dim=0)
+        if sharded:
+            weighted_values = aggregate.T @ self.values(x)
+            # A single collective preserves the same reduction order on each rank.
+            reduced = parallel.sum_replicated(torch.cat((mass[:, None], weighted_values), dim=1))
+            return reduced[:, 1:] / reduced[:, :1].clamp_min(1e-12), weights
+        aggregate = aggregate / mass.clamp_min(1e-12)
         return aggregate.T @ self.values(x), weights
 
 
@@ -48,8 +56,8 @@ class GALE(nn.Module):
         self.projection = nn.Linear(width, width)
         self.ff = nn.Sequential(nn.LayerNorm(width), mlp(width, 2 * width, width))
 
-    def encode(self, nodes, context, measure):
-        z, weights = self.slicing(self.norm(nodes), measure)
+    def encode(self, nodes, context, measure, sharded=False):
+        z, weights = self.slicing(self.norm(nodes), measure, sharded)
         gate = self.mix.sigmoid()
         return z + gate * self.physics(z, z) + (1 - gate) * self.geometry(z, context), weights
 
@@ -67,8 +75,8 @@ class Domain(nn.Module):
         self.blocks = nn.ModuleList(GALE(width, heads, slices) for _ in range(depth))
         self.output = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, n_out))
 
-    def encode(self, features, measure):
-        return self.embedding(features), self.context(self.geometry(features), measure)[0]
+    def encode(self, features, measure, sharded=False):
+        return self.embedding(features), self.context(self.geometry(features), measure, sharded)[0]
 
     def forward(self, features, measure):
         nodes, context = self.encode(features, measure)
@@ -89,10 +97,10 @@ class Interface(nn.Module):
         self.return_t = Attention(width, heads)
         self.gate = nn.Parameter(torch.full((2,), -2.0))
 
-    def forward(self, fluid, thermal, pair, geometry, zf, zt, previous, area):
-        prior = torch.zeros_like(fluid[pair[0]]) if previous is None else previous
+    def forward(self, fluid_interface, thermal_interface, geometry, zf, zt, previous, area):
+        prior = torch.zeros_like(fluid_interface) if previous is None else previous
         previous = prior + self.nodes(torch.cat(
-            [fluid[pair[0]], thermal[pair[1]], prior, geometry], dim=-1
+            [fluid_interface, thermal_interface, prior, geometry], dim=-1
         ))
         interface, weights = self.slice(previous, area)
         interface = interface + self.fluid(interface, zf) + self.thermal(interface, zt)
@@ -128,18 +136,22 @@ class CoupledModel(nn.Module):
     def forward_upstream(self, batch):
         x = batch["x"]
         if self.coupling == "legacy_geo":
+            if parallel.active():
+                raise ValueError("Use turbine-surrogate to domain-parallelize its legacy GeoTransolver")
             return {"fluid": self.fluid(x["fluid"]), "thermal": self.thermal(x["thermal"])}, None
         measure = batch["measure"]
-        f, cf = self.fluid.encode(x["fluid"], measure["fluid"])
+        sharded = parallel.active()
+        f, cf = self.fluid.encode(x["fluid"], measure["fluid"], sharded)
         t, ct = self.thermal.encode(x["thermal"], measure["thermal"])
         state = None
         pair = batch["pair"]
         for index, (fluid, thermal) in enumerate(zip(self.fluid.blocks, self.thermal.blocks)):
-            zf, wf = fluid.encode(f, cf, measure["fluid"])
+            zf, wf = fluid.encode(f, cf, measure["fluid"], sharded)
             zt, wt = thermal.encode(t, ct, measure["thermal"])
             if self.coupling == "interface" and len(pair[0]):
                 zf, zt, state = self.interface[index](
-                    f, t, pair, batch["interface_geometry"], zf, zt, state, batch["area"]
+                    parallel.take_fluid(f, pair[0], batch.get("fluid_shard")), t[pair[1]],
+                    batch["interface_geometry"], zf, zt, state, batch["area"]
                 )
             f = fluid.decode(f, zf, wf)
             t = thermal.decode(t, zt, wt)
@@ -156,7 +168,7 @@ class CoupledModel(nn.Module):
         has_force = mapped.new_zeros((len(mapped), 1))
         if batch["pressure_map"] is not None:
             source, target, coefficients = batch["pressure_map"]
-            pressure = prediction["fluid"][source, 3:4]
+            pressure = parallel.take_fluid(prediction["fluid"][:, 3:4], source, batch.get("fluid_shard"))
             pressure = pressure * batch["pressure_scale"] + batch["pressure_mean"]
             force = force.index_add(0, target, pressure * coefficients)
             has_force[target] = 1
