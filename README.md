@@ -47,3 +47,17 @@ python -m unittest discover -s tests -v
 ## AI-CHT + FEM
 
 `python -m mpgeo fem --config configs/fem.yaml` 支持小规模均匀各向同性线性热弹性参考算例。FEM 输入 NPZ 包含 `xyz[N,3]`、`node_id[N]`（与预测的结构节点逐项一致）、`tetra[E,4]`（线性四面体连接）、`fixed[N,3]`（布尔型零位移自由度约束）以及可选的 `force[N,3]`（预测未提供节点力时必填）。该入口要求完整体域温度覆盖。输出位移、约束反力以及单元常应力和工程应变，分量顺序为 xx、yy、zz、xy、yz、zx。Data_TH 原结构网格是二次单元，此参考 FEM 的验证使用线性四面体热膨胀解析算例。
+
+## Slurm 集群冒烟测试
+
+在本机开发、提交并推送。集群端从项目目录拉取代码，激活与集群加速卡适配的 PyTorch 环境，再通过 Slurm 提交作业。
+
+```bash
+cd "$HOME/Projects/multiphysics-geotransolver"
+git pull --ff-only
+MP_DEVICE=cuda:0 sbatch --partition=YOUR_PARTITION --gres=gpu:1 scripts/cluster_smoke.sbatch
+```
+
+将示例分区和 `--gres` 替换成站点的实际资源参数。若当前 PyTorch 环境通过独立设备命名空间暴露加速卡，请将 `MP_DEVICE` 改为该环境的设备字符串。`MP_PYTHON` 可指定计算节点上已装好依赖的解释器绝对路径。CPU 排查可提交 `MP_DEVICE=cpu sbatch scripts/cluster_smoke.sbatch`，按站点要求指定 CPU 分区。
+
+脚本默认从 `$HOME/Dataset/Data_TH` 读数据。可通过 `MP_DATA_ROOT` 和 `MP_PROJECT_DIR` 覆盖数据和项目路径。每个作业将生成独立的 `runs/cluster_smoke/<job_id>/config.yaml`，运行预处理、一轮训练和留出工况推理。Slurm 日志默认写到提交目录的 `slurm-<job_id>.out`。训练与验证损失应为有限值，并产生 `training/best.pt` 和 `prediction/ORI_case007.metrics.json`。
