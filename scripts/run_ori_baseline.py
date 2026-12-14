@@ -13,6 +13,7 @@ from ori_flow_reference import evaluate_flow
 
 
 MODES = ("independent", "interface")
+ORI_FLUID_NODES = 4_911_626
 
 
 def invoke(command, config, path):
@@ -39,30 +40,52 @@ def run(args):
     root = args.output.resolve()
     config = yaml.safe_load(Path("configs/data_th_ori.yaml").read_text())
     legacy = args.turbine_root.resolve()
-    modes = (*MODES, "legacy_geo") if args.include_legacy else MODES
+    if args.capacity_probe and args.include_legacy:
+        raise SystemExit("The capacity probe runs the interface model only.")
+    modes = ("interface",) if args.capacity_probe else MODES
+    if args.include_legacy:
+        modes += ("legacy_geo",)
     if args.include_legacy and not (legacy / "tfai/models/_vendor/geotransolver2/__init__.py").is_file():
         raise SystemExit(f"Portable GeoTransolver missing under {legacy}; set MP_TURBINE_ROOT.")
-    if args.epochs < 1 or args.nodes < 1 or args.interface_nodes < 1:
-        raise SystemExit("Epoch and node counts must be positive.")
+    if args.epochs < 1 or args.nodes < 0 or args.interface_nodes < 1:
+        raise SystemExit("Epochs and interface node count must be positive. Fluid node count can be zero.")
     print(f"ORI baseline: PyTorch {torch.__version__}, {torch.empty(1, device=args.device).device}", flush=True)
     root.mkdir(parents=True, exist_ok=False)
     config["cpu_threads"] = args.cpus
     config["data"].update(root=str(args.data.resolve()), prepared=str(root / "prepared"))
     config["data"]["limits"] = dict(
-        fluid=args.nodes, thermal=args.nodes, structural=args.nodes, interface=args.interface_nodes
+        fluid=args.nodes or None, thermal=args.nodes or 8192,
+        structural=args.nodes or 8192, interface=args.interface_nodes,
     )
+    if args.capacity_probe:
+        config["data"]["splits"]["train"] = ["case001"]
+    epochs = 1 if args.capacity_probe else args.epochs
     (root / "provenance.json").write_text(json.dumps(dict(
         torch=torch.__version__, device=args.device, seed=config["seed"],
         multiphysics_commit=revision(Path.cwd()), turbine_commit=revision(legacy) if args.include_legacy else None,
-        turbine_root=str(legacy), epochs=args.epochs, modes=modes,
+        turbine_root=str(legacy), epochs=epochs, modes=modes, capacity_probe=args.capacity_probe,
     ), indent=2) + "\n")
     invoke("prepare", config, root / "prepare.yaml")
 
     prepared = root / "prepared"
-    flow, _ = evaluate_flow(prepared)
+    if args.nodes == 0:
+        import numpy as np
+
+        ids = np.arange(1, ORI_FLUID_NODES + 1)
+        for path in sorted(prepared.glob("ORI_*.npz")):
+            with np.load(path) as case:
+                if not np.array_equal(case["fluid_id"], ids):
+                    raise ValueError(f"{path.name}: expected all {ORI_FLUID_NODES} native ORI fluid node IDs")
+        print(f"Validated {ORI_FLUID_NODES} native fluid node IDs per case", flush=True)
+
+    if args.capacity_probe:
+        flow = []
+    else:
+        flow, _ = evaluate_flow(prepared)
     flow = [dict(model="pressure_interpolation", **entry) for entry in flow]
     response, fields, performance = [], [], []
-    write_table(root / "flow_reference_comparison.csv", flow)
+    if flow:
+        write_table(root / "flow_reference_comparison.csv", flow)
     for mode in modes:
         print(f"\n=== {mode} ===", flush=True)
         trial = deepcopy(config)
@@ -73,7 +96,7 @@ def run(args):
                 legacy_root=str(legacy), global_dim=len(config["schema"]["condition_scales"])
             )
         trial["training"].update(
-            epochs=args.epochs, device=args.device, output=str(trial_root / "training")
+            epochs=epochs, device=args.device, output=str(trial_root / "training")
         )
         trial["inference"].update(
             device=args.device, checkpoint=str(trial_root / "training" / "best.pt"),
@@ -81,6 +104,9 @@ def run(args):
         )
         path = trial_root / "config.yaml"
         invoke("train", trial, path)
+        if args.capacity_probe:
+            print(f"Capacity probe complete: {trial_root / 'training/summary.json'}", flush=True)
+            return
         eval_config = deepcopy(trial)
         # Extra predictions serve the historical backpressure-response diagnostics.
         eval_config["inference"]["cases"] = [
@@ -118,7 +144,10 @@ def main():
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--cpus", type=int, default=4)
     parser.add_argument("--epochs", type=int, default=25)
-    parser.add_argument("--nodes", type=int, default=8192)
+    parser.add_argument("--nodes", type=int, default=8192,
+                        help="Random nodes per domain; 0 uses all native ORI fluid nodes and samples the solid domains.")
+    parser.add_argument("--capacity-probe", action="store_true",
+                        help="Run one interface-model update on case001 and validate on case006.")
     parser.add_argument("--interface-nodes", type=int, default=1024)
     run(parser.parse_args())
 

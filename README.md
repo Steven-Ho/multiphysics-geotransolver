@@ -85,3 +85,14 @@ turbine-surrogate 的 `docs/data_th_ori_s1_analysis.md` 记录了原生 4,911,62
 - `field_comparison.csv` 给出验证与测试工况的各域误差。 `training_comparison.csv` 包含参数量、训练时间、最佳验证轮次、优化步数和 CUDA 峰值已分配显存。
 
 若也要用当前方案重训 portable GeoTransolver，可提交 `sbatch scripts/cluster_ori_baseline.sbatch --include-legacy`。默认从 `$HOME/Projects/turbine-surrogate` 读取源码，可用 `MP_TURBINE_ROOT` 覆盖。该可选组用于比较骨干差异，历史整域结果仍按其原设置解释。
+
+## 与历史 ORI 的原生流体网格对齐
+
+历史整域实验使用 ORI 每工况原生 4,911,626 个流体节点。先在集群上提交单卡容量探针，再决定正式实验的资源和实现。
+
+```bash
+mkdir -p logs
+sbatch scripts/cluster_ori_full_probe.sbatch
+```
+
+探针逐工况核验完整的原生流体节点 ID（1 至 4,911,626），用 `case001` 做一次全参数更新，用 `case006` 做一次全流体域验证。固体传热和结构仍分别采样 8192 点，传热域额外保留最多 1024 个配对界面点，历史训练只有流体域。结果位于 `runs/ori_full_probe/<job_id>/`，成功后 `interface/training/summary.json` 包含峰值 CUDA 已分配显存。当前模型使用单进程、单设备。若容量不足，后续需实现分块重计算或流体域并行，再运行正式的同网格实验。
