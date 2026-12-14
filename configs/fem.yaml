@@ -1,0 +1,9 @@
+fem:
+  prediction: runs/cht/prediction/case.npz
+  mesh: input/structural_mesh.npz
+  output: runs/cht/fem/case.npz
+  material:
+    young: 2.0e+11
+    poisson: 0.3
+    alpha: 1.0e-05
+    reference_temperature: 293.15

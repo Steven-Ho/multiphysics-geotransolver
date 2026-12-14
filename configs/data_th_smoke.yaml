@@ -1,0 +1,55 @@
+seed: 42
+cpu_threads: 4
+data:
+  root: /data/hesc/Downloads/Data_TH
+  prepared: runs/data_th_smoke/prepared
+  geometries: [ORI]
+  splits:
+    train: [case001, case004]
+    val: [case006]
+    test: [case007]
+  limits:
+    fluid: 4096
+    thermal: 4096
+    structural: 4096
+    interface: 512
+  mapping_max_distance: 0.012
+  mapping_neighbors: 4
+schema:
+  origin: [0.45, 0.0, 0.36]
+  length_scale: 0.15
+  condition_scales: [3000000, 2000, 2000000, 1000, 1, 1, 1, 1, 1]
+  temperature_scale: 100
+  fields:
+    fluid: [VelocityX, VelocityY, VelocityZ, Pressure, Temperature, SpeciesDensity]
+    thermal: [Temperature]
+    structural: [S_eqv, EPEL_eqv]
+  units:
+    fluid: [m/s, m/s, m/s, Pa, K, kg/m^3]
+    thermal: [K]
+    structural: [Pa, '1']
+model:
+  width: 48
+  heads: 4
+  depth: 2
+  slices:
+    fluid: 24
+    thermal: 16
+    structural: 16
+    interface: 8
+  coupling: interface
+loss:
+  fluid: 1
+  thermal: 1
+  structural: 1
+  interface_temperature: 0.05
+training:
+  epochs: 3
+  device: cpu
+  learning_rate: 0.001
+  output: runs/data_th_smoke/training
+inference:
+  device: cpu
+  checkpoint: runs/data_th_smoke/training/best.pt
+  split: test
+  output: runs/data_th_smoke/prediction

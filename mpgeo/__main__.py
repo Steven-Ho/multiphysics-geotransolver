@@ -1,0 +1,170 @@
+"""Command-line workflow for preparation, training, inference and FEM handoff."""
+import argparse
+import json
+from pathlib import Path
+import random
+
+import numpy as np
+import torch
+import yaml
+
+from .case import fit_stats, load, metrics, objective, unscale
+from .data_th import DOMAINS, convert, discover
+from .model import CoupledModel
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+
+
+def prepare(config):
+    options = config["data"]
+    destination = Path(options["prepared"])
+    destination.mkdir(parents=True, exist_ok=True)
+    selected = set(options["geometries"])
+    splits = options["splits"]
+    if set(splits) != {"train", "val", "test"} or any(not value for value in splits.values()):
+        raise ValueError("Explicit nonempty train, val and test case groups are required")
+    groups = {case: name for name, cases in splits.items() for case in cases}
+    if len(groups) != sum(map(len, splits.values())):
+        raise ValueError("A condition is assigned to multiple splits")
+    manifest = {name: [] for name in splits}
+    seen = set()
+    for geometry, case, cgns, dpf, condition in discover(Path(options["root"])):
+        if geometry not in selected or case not in groups:
+            continue
+        name = f"{geometry}_{case}.npz"
+        arrays = convert(cgns, dpf, condition, options["limits"],
+                         np.random.default_rng(config["seed"]), options["mapping_max_distance"],
+                         options.get("mapping_neighbors", 4))
+        temp = destination / f"{geometry}_{case}.tmp.npz"
+        np.savez(temp, **arrays)
+        temp.replace(destination / name)
+        manifest[groups[case]].append(name)
+        seen.add((geometry, case))
+        print(name, {d: len(arrays[f"{d}_xyz"]) for d in DOMAINS},
+              "interface", len(arrays["interface_f"]),
+              "interface_match", round(arrays["interface_candidate_coverage"], 3),
+              "coverage", round((arrays["temperature_weights"].sum(axis=1) > 0).mean(), 3), flush=True)
+    missing = {(geometry, case) for geometry in selected for case in groups} - seen
+    if missing:
+        raise ValueError(f"Missing requested cases: {sorted(missing)}")
+    write_json(destination / "splits.json", manifest)
+
+
+def datasets(config):
+    root = Path(config["data"]["prepared"])
+    groups = json.loads((root / "splits.json").read_text())
+    names = [name for split in ("train", "val", "test") for name in groups[split]]
+    if len({(root / name).resolve() for name in names}) != len(names):
+        raise ValueError("Duplicate samples across dataset groups")
+    return {group: [root / name for name in files] for group, files in groups.items()}
+
+
+def train(config):
+    data = datasets(config)
+    spec = config["schema"]
+    settings = config["training"]
+    if not data["train"] or not data["val"] or settings["epochs"] < 1:
+        raise ValueError("Training requires train and validation cases and a positive epoch count")
+    stats = fit_stats(data["train"], spec["fields"])
+    device = settings["device"]
+    example = load(data["train"][0], spec, stats, device)
+    inputs = {domain: example["x"][domain].shape[1] for domain in DOMAINS}
+    outputs = {domain: len(spec["fields"][domain]) for domain in DOMAINS}
+    params = {"inputs": inputs, "outputs": outputs, **config["model"]}
+    model = CoupledModel(**params).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=settings["learning_rate"])
+    rng = random.Random(config["seed"])
+    run = Path(settings["output"])
+    run.mkdir(parents=True, exist_ok=True)
+    best = float("inf")
+    history = []
+    for epoch in range(1, settings["epochs"] + 1):
+        losses = {}
+        for phase in ("train", "val"):
+            paths = list(data[phase])
+            training = phase == "train"
+            model.train(training)
+            if training:
+                rng.shuffle(paths)
+            values = []
+            with torch.set_grad_enabled(training):
+                for path in paths:
+                    batch = load(path, spec, stats, device)
+                    loss = objective(model(batch), batch, stats, spec, config["loss"])
+                    if not torch.isfinite(loss):
+                        raise ValueError(f"Nonfinite objective for {path}")
+                    if training:
+                        optimizer.zero_grad(set_to_none=True)
+                        loss.backward()
+                        optimizer.step()
+                    values.append(loss.item())
+            losses[phase] = float(np.mean(values))
+        history.append(dict(epoch=epoch, **losses))
+        print(history[-1], flush=True)
+        if losses["val"] < best:
+            best = losses["val"]
+            temporary = run / "best.tmp.pt"
+            torch.save(dict(model=model.state_dict(), params=params, stats=stats,
+                            schema=spec, config=config, epoch=epoch), temporary)
+            temporary.replace(run / "best.pt")
+        write_json(run / "history.json", history)
+
+
+@torch.inference_mode()
+def predict(config):
+    options = config["inference"]
+    device = options["device"]
+    state = torch.load(options["checkpoint"], map_location=device, weights_only=True)
+    spec, stats = state["schema"], state["stats"]
+    model = CoupledModel(**state["params"]).to(device).eval()
+    output = Path(options["output"])
+    output.mkdir(parents=True, exist_ok=True)
+    groups = [Path(name) for name in options["cases"]] if options.get("cases") else datasets(config)[options["split"]]
+    for path in groups:
+        batch = load(path, spec, stats, device)
+        predicted = model(batch)
+        with np.load(path) as case:
+            arrays = {key: case[key] for key in case.files if key.endswith(("_xyz", "_id"))}
+            for key in ("temperature_distance", "interface_f", "interface_t", "interface_area", "interface_candidate_coverage"):
+                if key in case:
+                    arrays[key] = case[key]
+        arrays.update({f"{domain}_prediction": unscale(predicted, stats, domain).cpu().numpy()
+                       for domain in DOMAINS})
+        valid = batch["temperature_map"][1].sum(dim=1) > 0
+        mapped = predicted["mapped_temperature"] * stats["thermal"]["std"][0] + stats["thermal"]["mean"][0]
+        mapped[~valid] = torch.nan
+        arrays["structural_temperature_K"] = mapped.cpu().numpy()
+        arrays["temperature_valid"] = valid.cpu().numpy()
+        if batch["pressure_map"] is not None:
+            arrays["structural_force_N"] = predicted["force"].cpu().numpy()
+        for key in ("heat_flux", "fluid_power", "thermal_power"):
+            if key in predicted:
+                arrays[key] = predicted[key].cpu().numpy()
+        np.savez(output / f"{path.stem}.npz", **arrays)
+        report = metrics(predicted, batch, stats, spec)
+        write_json(output / f"{path.stem}.metrics.json", report)
+        print(path.stem, "coverage", report["temperature_map_coverage"], flush=True)
+    write_json(output / "schema.json", spec)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="python -m mpgeo")
+    parser.add_argument("command", choices=("prepare", "train", "predict", "fem"))
+    parser.add_argument("--config", type=Path, required=True)
+    args = parser.parse_args()
+    config = yaml.safe_load(args.config.read_text())
+    if args.command == "prepare":
+        prepare(config)
+    elif args.command == "fem":
+        from .fem import run
+        run(config["fem"])
+    else:
+        torch.manual_seed(config["seed"])
+        torch.set_num_threads(config.get("cpu_threads", 4))
+        {"train": train, "predict": predict}[args.command](config)
+
+
+if __name__ == "__main__":
+    main()

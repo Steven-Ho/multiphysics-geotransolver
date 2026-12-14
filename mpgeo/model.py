@@ -1,0 +1,156 @@
+"""Per-domain GALE with spatially supported interface exchange."""
+import torch
+from torch import nn
+
+
+def transfer(values, indices, weights):
+    """Interpolate fields with a fixed sparse stencil, preserving value gradients."""
+    return (values[indices] * weights[..., None]).sum(dim=1)
+
+
+def mlp(input_width, width, output_width):
+    return nn.Sequential(nn.Linear(input_width, width), nn.GELU(), nn.Linear(width, output_width))
+
+
+class Slicing(nn.Module):
+    def __init__(self, width, slices):
+        super().__init__()
+        self.assignment = nn.Linear(width, slices)
+        self.values = nn.Linear(width, width)
+
+    def forward(self, x, measure=None):
+        weights = self.assignment(x).softmax(dim=-1)
+        aggregate = weights if measure is None else measure[:, None] * weights
+        aggregate = aggregate / aggregate.sum(dim=0).clamp_min(1e-12)
+        return aggregate.T @ self.values(x), weights
+
+
+class Attention(nn.Module):
+    def __init__(self, width, heads):
+        super().__init__()
+        self.query = nn.LayerNorm(width)
+        self.context = nn.LayerNorm(width)
+        self.attention = nn.MultiheadAttention(width, heads, batch_first=True)
+
+    def forward(self, query, context):
+        key = self.context(context)
+        return self.attention(self.query(query), key, key, need_weights=False)[0]
+
+
+class GALE(nn.Module):
+    def __init__(self, width, heads, slices):
+        super().__init__()
+        self.norm = nn.LayerNorm(width)
+        self.slicing = Slicing(width, slices)
+        self.physics = Attention(width, heads)
+        self.geometry = Attention(width, heads)
+        self.mix = nn.Parameter(torch.zeros(()))
+        self.projection = nn.Linear(width, width)
+        self.ff = nn.Sequential(nn.LayerNorm(width), mlp(width, 2 * width, width))
+
+    def encode(self, nodes, context, measure):
+        z, weights = self.slicing(self.norm(nodes), measure)
+        gate = self.mix.sigmoid()
+        return z + gate * self.physics(z, z) + (1 - gate) * self.geometry(z, context), weights
+
+    def decode(self, nodes, z, weights):
+        nodes = nodes + self.projection(weights @ z)
+        return nodes + self.ff(nodes)
+
+
+class Domain(nn.Module):
+    def __init__(self, n_in, n_out, width, heads, slices, depth):
+        super().__init__()
+        self.embedding = mlp(n_in, width, width)
+        self.geometry = mlp(n_in, width, width)
+        self.context = Slicing(width, slices)
+        self.blocks = nn.ModuleList(GALE(width, heads, slices) for _ in range(depth))
+        self.output = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, n_out))
+
+    def encode(self, features, measure):
+        return self.embedding(features), self.context(self.geometry(features), measure)[0]
+
+    def forward(self, features, measure):
+        nodes, context = self.encode(features, measure)
+        for block in self.blocks:
+            nodes = block.decode(nodes, *block.encode(nodes, context, measure))
+        return self.output(nodes)
+
+
+class Interface(nn.Module):
+    def __init__(self, width, heads, slices):
+        super().__init__()
+        self.nodes = mlp(3 * width + 7, width, width)
+        self.slice = Slicing(width, slices)
+        self.fluid = Attention(width, heads)
+        self.thermal = Attention(width, heads)
+        self.internal = Attention(width, heads)
+        self.return_f = Attention(width, heads)
+        self.return_t = Attention(width, heads)
+        self.gate = nn.Parameter(torch.full((2,), -2.0))
+
+    def forward(self, fluid, thermal, pair, geometry, zf, zt, previous, area):
+        prior = torch.zeros_like(fluid[pair[0]]) if previous is None else previous
+        previous = prior + self.nodes(torch.cat(
+            [fluid[pair[0]], thermal[pair[1]], prior, geometry], dim=-1
+        ))
+        interface, weights = self.slice(previous, area)
+        interface = interface + self.fluid(interface, zf) + self.thermal(interface, zt)
+        interface = interface + self.internal(interface, interface)
+        gate_f, gate_t = self.gate.sigmoid()
+        return (zf + gate_f * self.return_f(zf, interface),
+                zt + gate_t * self.return_t(zt, interface), previous + weights @ interface)
+
+
+class CoupledModel(nn.Module):
+    def __init__(self, inputs, outputs, *, width, heads, slices, depth, coupling="interface"):
+        super().__init__()
+        if coupling not in {"interface", "independent"} or depth < 1:
+            raise ValueError("Expected positive depth and a supported coupling mode")
+        self.coupling = coupling
+        self.fluid = Domain(inputs["fluid"], outputs["fluid"], width, heads, slices["fluid"], depth)
+        self.thermal = Domain(inputs["thermal"], outputs["thermal"], width, heads, slices["thermal"], depth)
+        self.structural = Domain(inputs["structural"] + 6, outputs["structural"],
+                                 width, heads, slices["structural"], depth)
+        if coupling == "interface":
+            self.interface = nn.ModuleList(Interface(width, heads, slices["interface"]) for _ in range(depth))
+            self.flux = nn.Linear(width, 1)
+
+    def forward(self, batch):
+        x = batch["x"]
+        measure = batch["measure"]
+        f, cf = self.fluid.encode(x["fluid"], measure["fluid"])
+        t, ct = self.thermal.encode(x["thermal"], measure["thermal"])
+        state = None
+        pair = batch["pair"]
+        area = batch["area"]
+        for index, (fluid, thermal) in enumerate(zip(self.fluid.blocks, self.thermal.blocks)):
+            zf, wf = fluid.encode(f, cf, measure["fluid"])
+            zt, wt = thermal.encode(t, ct, measure["thermal"])
+            if self.coupling == "interface" and len(pair[0]):
+                zf, zt, state = self.interface[index](
+                    f, t, pair, batch["interface_geometry"], zf, zt, state, area
+                )
+            f = fluid.decode(f, zf, wf)
+            t = thermal.decode(t, zt, wt)
+        prediction = {"fluid": self.fluid.output(f), "thermal": self.thermal.output(t)}
+        indices, weights = batch["temperature_map"]
+        mapped = transfer(prediction["thermal"][:, :1], indices, weights)
+        prediction["mapped_temperature"] = mapped
+        valid = (weights.sum(dim=1, keepdim=True) > 0).to(mapped.dtype)
+        force = mapped.new_zeros((len(mapped), 3))
+        has_force = mapped.new_zeros((len(mapped), 1))
+        if batch["pressure_map"] is not None:
+            source, target, coefficients = batch["pressure_map"]
+            pressure = prediction["fluid"][source, 3:4]
+            pressure = pressure * batch["pressure_scale"] + batch["pressure_mean"]
+            force = force.index_add(0, target, pressure * coefficients)
+            has_force[target] = 1
+        prediction["force"] = force
+        structural_x = torch.cat((x["structural"], mapped, valid, force / batch["force_scale"], has_force), dim=1)
+        prediction["structural"] = self.structural(structural_x, measure["structural"])
+        if state is not None and area is not None:
+            flux = self.flux(state) * batch["flux_scale"]
+            power = area[:, None] * flux
+            prediction.update(heat_flux=flux, fluid_power=-power, thermal_power=power)
+        return prediction

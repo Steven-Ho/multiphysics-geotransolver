@@ -1,0 +1,7 @@
+seed: 42
+cpu_threads: 4
+inference:
+  device: cpu
+  checkpoint: runs/data_th_smoke/training/best.pt
+  cases: [runs/data_th_smoke/prepared/ORI_case007.npz]
+  output: runs/data_th_smoke/prediction
