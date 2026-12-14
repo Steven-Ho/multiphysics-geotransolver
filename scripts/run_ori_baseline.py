@@ -1,4 +1,4 @@
-"""Run three ORI baselines on shared samples and export comparison tables."""
+"""Run ORI baselines and export comparison tables."""
 import argparse
 from copy import deepcopy
 import csv
@@ -9,8 +9,10 @@ import sys
 
 import yaml
 
+from ori_flow_reference import evaluate_flow
 
-MODES = ("legacy_geo", "independent", "interface")
+
+MODES = ("independent", "interface")
 
 
 def invoke(command, config, path):
@@ -37,7 +39,8 @@ def run(args):
     root = args.output.resolve()
     config = yaml.safe_load(Path("configs/data_th_ori.yaml").read_text())
     legacy = args.turbine_root.resolve()
-    if not (legacy / "tfai/models/_vendor/geotransolver2/__init__.py").is_file():
+    modes = (*MODES, "legacy_geo") if args.include_legacy else MODES
+    if args.include_legacy and not (legacy / "tfai/models/_vendor/geotransolver2/__init__.py").is_file():
         raise SystemExit(f"Portable GeoTransolver missing under {legacy}; set MP_TURBINE_ROOT.")
     if args.epochs < 1 or args.nodes < 1 or args.interface_nodes < 1:
         raise SystemExit("Epoch and node counts must be positive.")
@@ -50,13 +53,17 @@ def run(args):
     )
     (root / "provenance.json").write_text(json.dumps(dict(
         torch=torch.__version__, device=args.device, seed=config["seed"],
-        multiphysics_commit=revision(Path.cwd()), turbine_commit=revision(legacy),
-        turbine_root=str(legacy), epochs=args.epochs, modes=MODES,
+        multiphysics_commit=revision(Path.cwd()), turbine_commit=revision(legacy) if args.include_legacy else None,
+        turbine_root=str(legacy), epochs=args.epochs, modes=modes,
     ), indent=2) + "\n")
     invoke("prepare", config, root / "prepare.yaml")
 
-    fields, performance = [], []
-    for mode in MODES:
+    prepared = root / "prepared"
+    flow, _ = evaluate_flow(prepared)
+    flow = [dict(model="pressure_interpolation", **entry) for entry in flow]
+    response, fields, performance = [], [], []
+    write_table(root / "flow_reference_comparison.csv", flow)
+    for mode in modes:
         print(f"\n=== {mode} ===", flush=True)
         trial = deepcopy(config)
         trial_root = root / mode
@@ -74,12 +81,23 @@ def run(args):
         )
         path = trial_root / "config.yaml"
         invoke("train", trial, path)
-        invoke("predict", trial, path)
+        eval_config = deepcopy(trial)
+        # Extra predictions serve the historical backpressure-response diagnostics.
+        eval_config["inference"]["cases"] = [
+            str(prepared / f"ORI_case{number:03}.npz") for number in (1, 2, 5, 6, 7)
+        ]
+        invoke("predict", eval_config, trial_root / "evaluate.yaml")
+        model_flow, model_response = evaluate_flow(prepared, trial_root / "prediction")
+        flow.extend(dict(model=mode, **entry) for entry in model_flow)
+        response.extend(dict(model=mode, **entry) for entry in model_response)
+        write_table(root / "flow_reference_comparison.csv", flow)
+        write_table(root / "backpressure_response.csv", response)
         performance.append(dict(
             model=mode, **json.loads((trial_root / "training/summary.json").read_text())
         ))
         write_table(root / "training_comparison.csv", performance)
-        for metrics_file in sorted((trial_root / "prediction").glob("*.metrics.json")):
+        for number in (6, 7):
+            metrics_file = trial_root / "prediction" / f"ORI_case{number:03}.metrics.json"
             metrics = json.loads(metrics_file.read_text())
             for field, result in metrics.items():
                 if isinstance(result, dict):
@@ -96,6 +114,7 @@ def main():
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--turbine-root", type=Path, required=True)
+    parser.add_argument("--include-legacy", action="store_true")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--cpus", type=int, default=4)
     parser.add_argument("--epochs", type=int, default=25)

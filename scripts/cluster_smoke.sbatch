@@ -57,12 +57,13 @@ device="${MP_DEVICE:-cuda:0}"
 job_id="${SLURM_JOB_ID:-local-$$}"
 cd "$project_dir"
 if [[ "${1:-}" == --ori-baseline ]]; then
+  shift
   exec "$python_bin" scripts/run_ori_baseline.py \
     --data "$data_root" --output "${MP_RUN_DIR:-runs/ori_baseline/$job_id}" \
     --turbine-root "${MP_TURBINE_ROOT:-$HOME/Projects/turbine-surrogate}" \
     --device "$device" --cpus "${SLURM_CPUS_PER_TASK:-4}" \
     --epochs "${MP_EPOCHS:-25}" --nodes "${MP_SAMPLE_NODES:-8192}" \
-    --interface-nodes "${MP_INTERFACE_NODES:-1024}"
+    --interface-nodes "${MP_INTERFACE_NODES:-1024}" "$@"
 fi
 run_dir="${MP_RUN_DIR:-runs/cluster_smoke/$job_id}"
 

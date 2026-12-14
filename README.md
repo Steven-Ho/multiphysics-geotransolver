@@ -65,7 +65,7 @@ sbatch scripts/cluster_smoke.sbatch
 
 ## ORI 上的 GeoTransolver 对照实验
 
-从项目根目录提交。脚本默认读取同级 `$HOME/Projects/turbine-surrogate` 中的 portable PyTorch GeoTransolver。如果原项目位于其他目录，提交时设置 `MP_TURBINE_ROOT`。计算节点 Python 环境需要包含该 portable 后端依赖，如 `einops`。
+从项目根目录直接提交。默认运行两个多物理场原型，并参考 turbine-surrogate 已归档的 ORI 整域结果。
 
 ```bash
 cd "$HOME/Projects/multiphysics-geotransolver"
@@ -74,16 +74,14 @@ mkdir -p logs
 sbatch scripts/cluster_ori_baseline.sbatch
 ```
 
-单卡作业顺序训练三组模型，每组 25 轮。一次预处理为三组共享同一份节点采样，固定 seed=42、训练工况 case001–005、验证 case006、测试 case007，使用相同输入字段、结构分支、损失权重、优化器和验证选模规则。每域最多先均匀采样 8192 个节点，再在流体和传热域加入最多 1024 个匹配界面点。两种原型使用相同骨干宽度和层数；三组的参数量会单独记录。
+每组 25 轮，采用历史 ORI 划分：case001–005 训练、case006 验证、case007 测试。当前原型每域先采样最多 8192 个节点，再在流体和传热域加入最多 1024 个匹配界面点。两个原型使用相同配置，仅切换 `independent` 和 `interface`。原项目的历史训练保留自己的原生整域网格和训练预算。
 
-| 模式 | 流体和固体传热骨干 |
-|---|---|
-| `legacy_geo` | 两域各使用一个来自 turbine-surrogate 的 portable GeoTransolver，域间无界面 token |
-| `independent` | 分域 GALE 原型，关闭界面 token |
-| `interface` | 同一分域 GALE 原型，开启界面 token |
+turbine-surrogate 的 `docs/data_th_ori_s1_analysis.md` 记录了原生 4,911,626 个流体节点上的结果。CR15 迁移版和随机初始化版在 case006 的速度向量相对 L2 分别为 24.86% 和 28.15%，两组训练均以 400 轮为预算。该报告未包含 case007 的原版测试结果。其 `docs/data_th_geotransolver_finetuning_plan.md` 记录的全域背压插值 case007 参考值为速度向量 7.6937%、静压 0.5705%、静温 3.0331%（相对 L2）。采样模型的绝对误差与整域历史指标分别报告。
 
-三组均保留同样的界面温差损失和后接结构分支。比较 `legacy_geo` 与 `independent` 可以考察骨干差异；比较 `independent` 与 `interface` 可以考察界面交换的增量效果。结果为单 seed 的留出工况对照。
+输出在 `runs/ori_baseline/<job_id>/`：
 
-输出在 `runs/ori_baseline/<job_id>/`，其中 `field_comparison.csv` 包含逐字段 MAE、RMSE、相对 L2、界面温差和采样固体温度峰值误差，`training_comparison.csv` 包含最佳验证轮次、参数量、优化步数、训练耗时和 CUDA 峰值已分配显存。原版骨干路径和两个仓库的提交记录在 `provenance.json`。日志为 `logs/mpgeo_ori_<job_id>.{out,err}`。
+- `flow_reference_comparison.csv` 在采样节点上报告 case006 和 case007 的速度向量相对 L2、静压和静温误差，并给出同一评估节点上的背压插值结果和节点覆盖率。插值使用夹住目标背压的两个训练工况，依据原生节点 ID 对齐。
+- `backpressure_response.csv` 按历史报告口径计算 case001−case005、case006−case002 的速度差场相对 L2、幅值比和方向余弦。
+- `field_comparison.csv` 给出验证与测试工况的各域误差。 `training_comparison.csv` 包含参数量、训练时间、最佳验证轮次、优化步数和 CUDA 峰值已分配显存。
 
-历史 Rotor37 沐曦 GeoTransolver 400 轮实验的压力 RMSE 为 1666.6 Pa（见 turbine-surrogate 的 `reports/metax_long_20261112_analysis/REPORT.md`）。该历史实验使用不同数据、样本量和训练预算。ORI 上的排名使用本节三个模型的同口径结果。
+若也要用当前方案重训 portable GeoTransolver，可提交 `sbatch scripts/cluster_ori_baseline.sbatch --include-legacy`。默认从 `$HOME/Projects/turbine-surrogate` 读取源码，可用 `MP_TURBINE_ROOT` 覆盖。该可选组用于比较骨干差异，历史整域结果仍按其原设置解释。

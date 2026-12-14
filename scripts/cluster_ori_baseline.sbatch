@@ -12,4 +12,4 @@
 
 set -eo pipefail
 cd "${MP_PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$HOME/Projects/multiphysics-geotransolver}}"
-exec bash scripts/cluster_smoke.sbatch --ori-baseline
+exec bash scripts/cluster_smoke.sbatch --ori-baseline "$@"
