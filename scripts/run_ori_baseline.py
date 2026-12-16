@@ -57,8 +57,6 @@ def run(args):
         if args.capacity_probe or len(set(args.modes)) != len(args.modes):
             raise SystemExit("Explicit modes must be unique and cannot be combined with a capacity probe.")
         modes = tuple(args.modes)
-    if "shared_mesh" in modes and args.ranks > 1:
-        raise SystemExit("The shared-mesh baseline requires one rank.")
     if args.include_legacy:
         modes += ("legacy_geo",)
     if args.include_legacy and not (legacy / "tfai/models/_vendor/geotransolver2/__init__.py").is_file():
@@ -70,8 +68,8 @@ def run(args):
     config["cpu_threads"] = args.cpus
     config["data"].update(root=str(args.data.resolve()), prepared=str(root / "prepared"))
     config["data"]["limits"] = dict(
-        fluid=args.nodes or None, thermal=args.nodes or 8192,
-        structural=args.nodes or 8192, interface=args.interface_nodes,
+        fluid=args.nodes or None, thermal=None if args.full_solids else args.nodes or 8192,
+        structural=None if args.full_solids else args.nodes or 8192, interface=args.interface_nodes,
     )
     if args.capacity_probe:
         config["data"]["splits"]["train"] = ["case001"]
@@ -81,6 +79,7 @@ def run(args):
         multiphysics_commit=revision(Path.cwd()), turbine_commit=revision(legacy) if args.include_legacy else None,
         turbine_root=str(legacy), epochs=epochs, modes=modes, capacity_probe=args.capacity_probe,
         fluid_domain_ranks=args.ranks, matched_capacity=args.match_capacity, qoi=args.qoi,
+        limits=config["data"]["limits"],
     ), indent=2) + "\n")
     invoke("prepare", config, root / "prepare.yaml")
 
@@ -169,7 +168,9 @@ def main():
     parser.add_argument("--qoi", action="store_true", help="Fit a case-level QoI MLP and compare field-derived QoIs.")
     parser.add_argument("--include-legacy", action="store_true")
     parser.add_argument("--ranks", type=int, default=1)
-    parser.add_argument("--match-capacity", action="store_true")
+    parser.add_argument("--match-capacity", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--full-solids", action="store_true",
+                        help="Keep all thermal and structural nodes.")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--cpus", type=int, default=4)
     parser.add_argument("--epochs", type=int, default=25)

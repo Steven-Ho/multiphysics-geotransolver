@@ -35,7 +35,7 @@ def main():
     spec = dict(temperature_scale=4.)
     options = dict(interface_temperature=.25)
     models = {}
-    for mode in ("independent", "interface"):
+    for mode in ("independent", "interface", "direct_slice", "shared_mesh"):
         full = fixture()
         settings = dict(
             inputs=dict.fromkeys(domains, 3), outputs=widths, width=8, heads=2,
@@ -74,7 +74,7 @@ def main():
                 else:
                     torch.testing.assert_close(second.grad, first.grad, atol=3e-6, rtol=4e-5, msg=name)
         if parallel.primary():
-            print("Fluid-domain parity passed for independent and interface models", flush=True)
+            print(f"Fluid-domain parity passed for {", ".join(models)}", flush=True)
 
 
 if __name__ == "__main__":

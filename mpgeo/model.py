@@ -78,10 +78,10 @@ class Domain(nn.Module):
     def encode(self, features, measure, sharded=False):
         return self.embedding(features), self.context(self.geometry(features), measure, sharded)[0]
 
-    def forward(self, features, measure):
-        nodes, context = self.encode(features, measure)
+    def forward(self, features, measure, sharded=False):
+        nodes, context = self.encode(features, measure, sharded)
         for block in self.blocks:
-            nodes = block.decode(nodes, *block.encode(nodes, context, measure))
+            nodes = block.decode(nodes, *block.encode(nodes, context, measure, sharded))
         return self.output(nodes)
 
 
@@ -171,8 +171,6 @@ class CoupledModel(nn.Module):
     def forward(self, batch):
         x, measure, area = batch["x"], batch["measure"], batch["area"]
         if self.coupling == "shared_mesh":
-            if parallel.active():
-                raise ValueError("The shared-mesh baseline requires a single rank")
             names = tuple(self.heads)
             features = []
             for index, name in enumerate(names):
@@ -180,8 +178,15 @@ class CoupledModel(nn.Module):
                 tag = domain.new_zeros((len(domain), len(names)))
                 tag[:, index] = 1
                 features.append(torch.cat((nn.functional.pad(domain, (0, self.input_width - domain.shape[1])), tag), dim=1))
-            # Treat the three tagged grids as one unweighted point cloud.
-            encoded = self.shared(torch.cat(features), None)
+            nodes = torch.cat(features)
+            sharded = parallel.active()
+            measure_for_slicing = None
+            if sharded:
+                # The solid meshes are replicated. Count each solid node once
+                # across the collective while retaining its local predictions.
+                measure_for_slicing = nodes.new_ones(len(nodes))
+                measure_for_slicing[len(x["fluid"]):] = 1 / parallel.size()
+            encoded = self.shared(nodes, measure_for_slicing, sharded)
             prediction = {name: self.heads[name](part) for name, part in zip(
                 names, encoded.split([len(part) for part in features])
             )}

@@ -157,9 +157,7 @@ bash scripts/submit_ori_baselines.sh               # 正式运行，各 400 epoc
 | `qoi_mlp` / `qoi_train_mean` | 工况向量直接预测 QoI，与训练集均值比较 |
 
 场模型使用相同宽度、深度、种子及训练轮数。耦合模块和骨干共享会改变参数量，
-用 `training_comparison.csv` 同时报告参数、训练耗时和显存。V1 只支持
-单 rank，8 卡全流体网格建议另做规模实验，可用域并行作业传入
-`--modes independent direct_slice interface`。采样对照与全域作业分开报告。
+用 `training_comparison.csv` 同时报告参数、训练耗时和显存。采样对照与全域作业分开报告。
 
 - `field_comparison.csv` 和 `flow_reference_comparison.csv` 报告逐场误差及背压插值参照。
 - `backpressure_response.csv` 报告背压差场误差、幅值比和方向余弦。
@@ -167,3 +165,17 @@ bash scripts/submit_ori_baselines.sh               # 正式运行，各 400 epoc
   场模型和 QoI MLP 使用同一组有效参考节点。这里的分位数为采样节点分位数。
   QoI MLP 只用训练工况拟合输出归一化，用验证工况选择检查点。
   QoI MLP 每轮做一次全工况批更新，场模型每训练工况做一次更新。
+
+### ORI 全节点基线对照
+
+```bash
+MP_EPOCHS=2 bash scripts/submit_ori_full_baselines.sh   # 集群容量与端到端检查
+bash scripts/submit_ori_full_baselines.sh               # 正式运行，各 400 epoch
+```
+
+四组在同一个独占的单节点 8 卡作业中串行训练评估，统一使用宽度 48、深度 2。
+流体使用全部原生节点，传热与结构也保留全部节点。流体按原生顺序分片，传热
+与结构在每卡复制。界面耦合仍使用最多 1024 个配对点。共享网格模型在每层
+Slicing 汇总各卡的加权特征和权重分母，复制域每卡按进程数的倒数计权，
+使全局 token 中每个固体节点的总权重为 1。推理按原生节点顺序重组流体预测。
+结果位于 `runs/ori_domain_8gpu/<job_id>/`。
