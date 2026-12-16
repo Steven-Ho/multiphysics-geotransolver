@@ -131,3 +131,39 @@ sbatch scripts/cluster_ori_domain_8gpu.sbatch
 ```bash
 PYTHONPATH="$PWD" python -m torch.distributed.run --standalone --nproc-per-node=2 tests/domain_parallel_parity.py
 ```
+
+## ORI 基线训练与评估
+
+在集群提交 V0/V1/V3/V4 和工况级 QoI 对照：
+
+```bash
+MP_EPOCHS=2 bash scripts/submit_ori_baselines.sh   # 先验证整条链路
+bash scripts/submit_ori_baselines.sh               # 正式运行，各 400 epoch
+```
+
+脚本沿用单节点独占的单 GPU ORI 作业，默认每域采样最多 8192 点，
+流体和传热额外保留匹配界面点。所有组复用一次预处理，使用 case001–005
+训练、case006 选最佳检查点、case007 做最终测试。用 `MP_SAMPLE_NODES`
+调整采样预算。加 `--include-legacy` 可增加 portable GeoTransolver 对照。
+作业写入 `runs/ori_baseline/<job_id>/`。2 轮作业只检查流程，正式结果
+以各组 400 轮检查点为准。
+
+| 组 | 实现 |
+|---|---|
+| V0 `independent` | 分域骨干，温度单向映射到结构，无流热 token 交换 |
+| V1 `shared_mesh` | 拼接三域节点与域标识，共享 GALE 和分域输出头 |
+| V3 `direct_slice` | 流热 token 直接双向 Cross-Attention，结构继续走固定映射 |
+| V4 `interface` | 界面中介 token，结构继续走固定映射 |
+| `qoi_mlp` / `qoi_train_mean` | 工况向量直接预测 QoI，与训练集均值比较 |
+
+场模型使用相同宽度、深度、种子及训练轮数。耦合模块和骨干共享会改变参数量，
+用 `training_comparison.csv` 同时报告参数、训练耗时和显存。V1 只支持
+单 rank，8 卡全流体网格建议另做规模实验，可用域并行作业传入
+`--modes independent direct_slice interface`。采样对照与全域作业分开报告。
+
+- `field_comparison.csv` 和 `flow_reference_comparison.csv` 报告逐场误差及背压插值参照。
+- `backpressure_response.csv` 报告背压差场误差、幅值比和方向余弦。
+- `qoi_comparison.csv` 比较热域最高温度、热域温度 P95、结构等效应力 P95。
+  场模型和 QoI MLP 使用同一组有效参考节点。这里的分位数为采样节点分位数。
+  QoI MLP 只用训练工况拟合输出归一化，用验证工况选择检查点。
+  QoI MLP 每轮做一次全工况批更新，场模型每训练工况做一次更新。

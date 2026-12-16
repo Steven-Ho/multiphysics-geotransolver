@@ -114,9 +114,17 @@ class CoupledModel(nn.Module):
     def __init__(self, inputs, outputs, *, width, heads, slices, depth, coupling="interface",
                  legacy_root=None, global_dim=None):
         super().__init__()
-        if coupling not in {"interface", "independent", "legacy_geo"} or depth < 1:
+        if coupling not in {"interface", "independent", "legacy_geo", "shared_mesh", "direct_slice"} or depth < 1:
             raise ValueError("Expected positive depth and a supported coupling mode")
         self.coupling = coupling
+        if coupling == "shared_mesh":
+            self.shared = Domain(max(inputs.values()) + 3, width, width, heads, slices["fluid"], depth)
+            self.heads = nn.ModuleDict({name: nn.Linear(width, count) for name, count in outputs.items()})
+            self.input_width = max(inputs.values())
+            return
+        if coupling == "direct_slice":
+            self.fluid_cross = nn.ModuleList(Attention(width, heads) for _ in range(depth))
+            self.thermal_cross = nn.ModuleList(Attention(width, heads) for _ in range(depth))
         if coupling == "legacy_geo":
             from .legacy_geo import LegacyGeoDomain
             if not legacy_root or not global_dim:
@@ -153,13 +161,33 @@ class CoupledModel(nn.Module):
                     parallel.take_fluid(f, pair[0], batch.get("fluid_shard")), t[pair[1]],
                     batch["interface_geometry"], zf, zt, state, batch["area"]
                 )
+            if self.coupling == "direct_slice":
+                zf, zt = (zf + self.fluid_cross[index](zf, zt),
+                          zt + self.thermal_cross[index](zt, zf))
             f = fluid.decode(f, zf, wf)
             t = thermal.decode(t, zt, wt)
         return {"fluid": self.fluid.output(f), "thermal": self.thermal.output(t)}, state
 
     def forward(self, batch):
         x, measure, area = batch["x"], batch["measure"], batch["area"]
-        prediction, state = self.forward_upstream(batch)
+        if self.coupling == "shared_mesh":
+            if parallel.active():
+                raise ValueError("The shared-mesh baseline requires a single rank")
+            names = tuple(self.heads)
+            features = []
+            for index, name in enumerate(names):
+                domain = x[name]
+                tag = domain.new_zeros((len(domain), len(names)))
+                tag[:, index] = 1
+                features.append(torch.cat((nn.functional.pad(domain, (0, self.input_width - domain.shape[1])), tag), dim=1))
+            # Treat the three tagged grids as one unweighted point cloud.
+            encoded = self.shared(torch.cat(features), None)
+            prediction = {name: self.heads[name](part) for name, part in zip(
+                names, encoded.split([len(part) for part in features])
+            )}
+            state = None
+        else:
+            prediction, state = self.forward_upstream(batch)
         indices, weights = batch["temperature_map"]
         mapped = transfer(prediction["thermal"][:, :1], indices, weights)
         prediction["mapped_temperature"] = mapped
@@ -174,7 +202,8 @@ class CoupledModel(nn.Module):
             has_force[target] = 1
         prediction["force"] = force
         structural_x = torch.cat((x["structural"], mapped, valid, force / batch["force_scale"], has_force), dim=1)
-        prediction["structural"] = self.structural(structural_x, measure["structural"])
+        if self.coupling != "shared_mesh":
+            prediction["structural"] = self.structural(structural_x, measure["structural"])
         if state is not None and area is not None:
             flux = self.flux(state) * batch["flux_scale"]
             power = area[:, None] * flux

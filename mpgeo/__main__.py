@@ -89,11 +89,20 @@ def train(config):
     rng = random.Random(config["seed"])
     run = Path(settings["output"])
     run.mkdir(parents=True, exist_ok=True)
+    log_prefix = f"mpgeo {model.coupling}"
+    if parallel.primary():
+        print(f"{log_prefix} start epochs={settings['epochs']} device={device} "
+              f"fluid_domain_ranks={parallel.size()} seed={config['seed']} "
+              f"lr={settings['learning_rate']:.4g} output={run}", flush=True)
+        print(f"{log_prefix} splits=" + json.dumps({
+            split: [path.stem for path in paths] for split, paths in data.items()
+        }), flush=True)
     best = float("inf")
     best_epoch = None
     started = perf_counter()
     history = []
     for epoch in range(1, settings["epochs"] + 1):
+        epoch_started = perf_counter()
         losses = {}
         for phase in ("train", "val"):
             paths = list(data[phase])
@@ -115,10 +124,8 @@ def train(config):
                         optimizer.step()
                     values.append(loss.item())
             losses[phase] = float(np.mean(values))
-        history.append(dict(epoch=epoch, **losses))
         if not parallel.primary():
             continue
-        print(history[-1], flush=True)
         if losses["val"] < best:
             best = losses["val"]
             best_epoch = epoch
@@ -126,16 +133,27 @@ def train(config):
             torch.save(dict(model=model.state_dict(), params=params, stats=stats,
                             schema=spec, config=config, epoch=epoch), temporary)
             temporary.replace(run / "best.pt")
+        step = epoch * len(data["train"])
+        lr = optimizer.param_groups[0]["lr"]
+        epoch_wall_seconds = perf_counter() - epoch_started
+        history.append(dict(epoch=epoch, **losses, step=step, lr=lr,
+                            epoch_wall_seconds=epoch_wall_seconds, best_epoch=best_epoch))
+        print(f"{log_prefix} epoch={epoch}/{settings['epochs']} step={step} "
+              f"train={losses['train']:.7g} val={losses['val']:.7g} lr={lr:.4g} "
+              f"epoch_wall_seconds={epoch_wall_seconds:.3f} "
+              f"best_epoch={best_epoch} best_val={best:.7g}", flush=True)
         write_json(run / "history.json", history)
     peak = parallel.max_allocated(device)
     if not parallel.primary():
         return
-    write_json(run / "summary.json", dict(
+    summary = dict(
         trainable_parameters=trainable, best_epoch=best_epoch, best_validation_loss=best,
         optimizer_steps=len(data["train"]) * settings["epochs"],
         training_wall_seconds=perf_counter() - started,
         fluid_domain_ranks=parallel.size(), peak_allocated_bytes=peak,
-    ))
+    )
+    write_json(run / "summary.json", summary)
+    print(f"{log_prefix} complete " + json.dumps(summary), flush=True)
 
 
 @torch.no_grad()

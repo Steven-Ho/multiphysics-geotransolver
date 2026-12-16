@@ -13,6 +13,7 @@ from ori_flow_reference import evaluate_flow
 
 
 MODES = ("independent", "interface")
+EXTRA_MODES = ("shared_mesh", "direct_slice")
 ORI_FLUID_NODES = 4_911_626
 MATCHED_MODELS = {
     "independent": dict(width=76, depth=3),
@@ -52,6 +53,12 @@ def run(args):
     if args.capacity_probe and args.include_legacy:
         raise SystemExit("The capacity probe runs the interface model only.")
     modes = ("interface",) if args.capacity_probe else MODES
+    if args.modes:
+        if args.capacity_probe or len(set(args.modes)) != len(args.modes):
+            raise SystemExit("Explicit modes must be unique and cannot be combined with a capacity probe.")
+        modes = tuple(args.modes)
+    if "shared_mesh" in modes and args.ranks > 1:
+        raise SystemExit("The shared-mesh baseline requires one rank.")
     if args.include_legacy:
         modes += ("legacy_geo",)
     if args.include_legacy and not (legacy / "tfai/models/_vendor/geotransolver2/__init__.py").is_file():
@@ -73,7 +80,7 @@ def run(args):
         torch=torch.__version__, device=args.device, seed=config["seed"],
         multiphysics_commit=revision(Path.cwd()), turbine_commit=revision(legacy) if args.include_legacy else None,
         turbine_root=str(legacy), epochs=epochs, modes=modes, capacity_probe=args.capacity_probe,
-        fluid_domain_ranks=args.ranks, matched_capacity=args.match_capacity,
+        fluid_domain_ranks=args.ranks, matched_capacity=args.match_capacity, qoi=args.qoi,
     ), indent=2) + "\n")
     invoke("prepare", config, root / "prepare.yaml")
 
@@ -144,6 +151,12 @@ def run(args):
                     row = dict(metric=field, value=result, mae=None, rmse=None, relative_l2=None)
                 fields.append(dict(model=mode, case=metrics_file.name.removesuffix(".metrics.json"), **row))
         write_table(root / "field_comparison.csv", fields)
+    if args.qoi:
+        from ori_qoi import evaluate_qoi
+
+        write_table(root / "qoi_comparison.csv", evaluate_qoi(
+            prepared, root, modes, epochs, config, args.device
+        ))
     print(f"Comparison tables: {root}", flush=True)
 
 
@@ -152,6 +165,8 @@ def main():
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--turbine-root", type=Path, required=True)
+    parser.add_argument("--modes", nargs="+", choices=MODES + EXTRA_MODES)
+    parser.add_argument("--qoi", action="store_true", help="Fit a case-level QoI MLP and compare field-derived QoIs.")
     parser.add_argument("--include-legacy", action="store_true")
     parser.add_argument("--ranks", type=int, default=1)
     parser.add_argument("--match-capacity", action="store_true")
