@@ -179,3 +179,60 @@ bash scripts/submit_ori_full_baselines.sh               # 正式运行，各 400
 Slicing 汇总各卡的加权特征和权重分母，复制域每卡按进程数的倒数计权，
 使全局 token 中每个固体节点的总权重为 1。推理按原生节点顺序重组流体预测。
 结果位于 `runs/ori_domain_8gpu/<job_id>/`。
+
+### ORI 单流体原生网格对照
+
+在集群的 `turbine-surrogate` 仓库中，复用 Data_TH 的训练入口。以下命令使用随机初始化、seed 42、400 轮，按 case006 的速度向量相对 L2 选权重，并导出 case007 的分片预测。预处理目录和作业输出目录请指向集群上的实际路径。
+
+```bash
+mkdir -p logs
+DATA_TH_STAGE=fit DATA_TH_GPUS=8 DATA_TH_PREPARED="$ori_prepared" DATA_TH_FIT_OUTPUT="$geo_run" \
+  sbatch --gres=gpu:8 scripts/slurm_data_th.sh --schemes ORI --nodes 0 --epochs 400 \
+    --init random --lr 0.001 --roles --seed 42 --no-early-stop --test
+```
+
+作业完成后，在 MPGeo 仓库中评分。默认使用 2776 的 `independent` 预测，可用
+`--mpgeo-modes independent shared_mesh` 加入其他已导出全场预测的模式。
+
+```bash
+python scripts/compare_ori_fluid.py \
+  --mpgeo-run runs/ori_domain_8gpu/2776 --turbine-root ../turbine-surrogate \
+  --turbine-prepared "$ori_prepared" --geo-run "$geo_run" \
+  --output runs/ori_domain_8gpu/2776/case007_fluid_comparison.csv
+```
+
+POD 复用 `turbine-surrogate` 的 Data_TH snapshot POD，以 case001–005 拟合模态，
+对模态系数做背压线性插值，用 case006 的速度向量误差选择秩。满秩 POD 在数值精度内
+等价于原场背压插值。四组结果均用同一原生节点参考速度和无权重相对 L2，CSV
+输出速度向量及 X/Y/Z 四项，值为比率。评分入口检查两个项目的原生网格和速度
+标签一致，并检查 GeoTransolver 分片无遗漏或重复。默认集群训练依赖
+`slurm_data_th.sh` 所需的环境和 CR15 源检查点元数据。
+
+### ORI 热域和结构域独立基线
+
+单域 GALE 分别预测热域温度及结构等效应力、等效塑性应变，仅输入该域的
+坐标、已知边界标签和工况。两域分别训练和选权重，结构模型不输入其他模型
+预测的温度或压力。GALE 复用 2776 `independent` 的宽度、深度、注意力头数和
+各域 token 数，训练使用 2776 已准备的节点。POD 从原始 ORI 训练工况的对应节点
+拟合模态，在背压维度线性插值系数，按变量在 case006 选择秩。case007 的有效节点
+和参考值统一使用 2776 预处理结果。温度峰值误差以该评分网格为准。
+
+在 MPGeo 集群 checkout 中执行以下命令。已有 ORI 数据路径可通过 `MP_DATA_ROOT` 覆盖。
+
+```bash
+cd "$HOME/Projects/multiphysics-geotransolver"
+mkdir -p logs
+export MP_DATA_ROOT="${MP_DATA_ROOT:-$HOME/Dataset/Data_TH}"
+export TURBINE_VENV="${TURBINE_VENV:-$HOME/venvs/turbine-metax}"
+
+sbatch --job-name=mpgeo-ori-solids --gres=gpu:1 --cpus-per-task=4 \
+  --mem=64G --time=04:00:00 --output=logs/mpgeo_ori_solids_%j.out \
+  --wrap='module load conda-py31010/3.10.10 && source "$TURBINE_VENV/bin/activate" && python -m scripts.compare_ori_solids \
+    --data "$MP_DATA_ROOT" --mpgeo-run runs/ori_domain_8gpu/2776 \
+    --output runs/ori_domain_8gpu/2776/solid_baselines'
+```
+
+结果为 `solid_baselines/case007_solid_comparison.csv`，并保存两域各自的最佳 GALE
+权重。可以用 `--domain thermal` 或 `--domain structural` 单独运行一个域，使用不同
+输出目录分别保留 CSV。要加入其他已导出的 MPGeo 模式，可传
+`--mpgeo-modes independent shared_mesh`。
