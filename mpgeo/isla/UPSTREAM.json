@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/NVIDIA/physicsnemo",
+  "tag": "v2.3.0",
+  "commit": "84ffe103a9e228335ca59987ed3674c0c2715195",
+  "license": "Apache-2.0",
+  "vendored": "physicsnemo/experimental/models/isla/_blocks.py",
+  "changes": "Portable PyTorch eager blocks from turbine-surrogate/tfai/models/_vendor/isla_torch/blocks.py. kernels.py extracts KernelBasis and BoundaryRead from that port's model.py. Local multi-domain adapters use centroid geometry and Cartesian outputs."
+}

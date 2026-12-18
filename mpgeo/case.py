@@ -94,10 +94,25 @@ def load(path, spec, stats, device):
                     or not torch.isfinite(coefficients).all()):
                 raise ValueError(f"{path}: invalid pressure-to-force operator")
             pressure = source, target, coefficients
+        boundary = {}
+        if "fluid_boundary" in case:
+            for domain in DOMAINS:
+                table = floating(case[domain + "_boundary"])
+                if (table.ndim != 2 or table.shape[1] != 13 or not len(table)
+                        or not torch.isfinite(table).all() or (table[:, 6] <= 0).any()):
+                    raise ValueError(f"Invalid {domain} boundary in {path}")
+                table[:, :3] = (table[:, :3] - floating(spec["origin"])) / spec["length_scale"]
+                table[:, 6] /= spec["length_scale"] ** 2
+                boundary[domain] = table
+            for side, domain in zip("ft", DOMAINS):
+                ids = index(case["boundary_" + side])
+                if ids.shape != pair[0].shape or (ids < 0).any() or (ids >= len(boundary[domain])).any():
+                    raise ValueError(f"Invalid {domain} interface face indices")
+                boundary[side] = ids
         flux = floating(case["interface_heat_flux"]) if "interface_heat_flux" in case else None
         if flux is not None and (area is None or flux.shape != (len(area), 1)):
             raise ValueError(f"{path}: invalid heat flux labels")
-    return dict(x=x, fluid_shard=fluid_shard, fluid_size=len(fluid_xyz), labels=labels, measure=measure, pair=pair, area=area, interface_geometry=geometry,
+    return dict(boundary=boundary, conditions=conditions, x=x, fluid_shard=fluid_shard, fluid_size=len(fluid_xyz), labels=labels, measure=measure, pair=pair, area=area, interface_geometry=geometry,
                 temperature_map=(indices, weights), pressure_map=pressure, flux_labels=flux,
                 pressure_mean=stats["fluid"]["mean"][3], pressure_scale=stats["fluid"]["std"][3],
                 flux_scale=spec.get("flux_scale", 1), force_scale=spec.get("force_scale", 1))

@@ -74,16 +74,23 @@ config="$run_dir/config.yaml"
 "$python_bin" - "$config" "$data_root" "$run_dir" "$device" "${SLURM_CPUS_PER_TASK:-4}" <<'PY'
 from pathlib import Path
 import sys
+import os
 
 import torch
 import yaml
 
 config_path, data_root, run_dir, device, cpu_threads = sys.argv[1:]
 run = Path(run_dir).resolve()
-config = yaml.safe_load(Path("configs/data_th_smoke.yaml").read_text())
+recipe = os.environ.get("MP_RECIPE", "data_th_smoke")
+config = yaml.safe_load(Path(f"configs/{recipe}.yaml").read_text())
+if config["model"].get("backbone") == "isla":
+    config["model"]["coupling"] = os.environ.get("MP_COUPLING", "cht")
+    if config["model"]["coupling"] in ("independent", "sequential"):
+        config["loss"]["interface_temperature"] = 0
+    print("ISLA", recipe, config["model"], flush=True)
 config["cpu_threads"] = int(cpu_threads)
 config["data"].update(root=data_root, prepared=str(run / "prepared"))
-config["training"].update(device=device, epochs=1, output=str(run / "training"))
+config["training"].update(device=device, epochs=int(os.environ.get("MP_EPOCHS", "1")), output=str(run / "training"))
 config["inference"].update(
     device=device,
     checkpoint=str(run / "training" / "best.pt"),

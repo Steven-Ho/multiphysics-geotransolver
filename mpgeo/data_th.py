@@ -53,14 +53,21 @@ def positions(zone):
     return np.column_stack([zone[f"GridCoordinates/Coordinate{axis}/ data"][:] for axis in "XYZ"])
 
 
-def interface(fluid, thermal, xyz_f, xyz_t, rng, count):
+def patch_vertices(zone, name, size, use_faces):
+    if use_faces:
+        from .isla.surface import triangles
+        return np.unique(triangles(zone[name], size))
+    return zone[f"ZoneBC/{name}/PointList/ data"][:].ravel() - 1
+
+
+def interface(fluid, thermal, xyz_f, xyz_t, rng, count, use_faces=False):
     sides = []
-    for zone in (fluid, thermal):
+    for zone, xyz in ((fluid, xyz_f), (thermal, xyz_t)):
         names = [name for name in zone["ZoneBC"] if "FSI Interface" in name]
         if len(names) != 1:
             raise ValueError(f"Expected one FSI interface in {zone.name}")
         name = names[0]
-        sides.append(zone[f"ZoneBC/{name}/PointList/ data"][:].ravel() - 1)
+        sides.append(patch_vertices(zone, name, len(xyz), use_faces))
     f, t = sides
     if f.shape == t.shape:
         valid = (f >= 0) & (t >= 0)
@@ -89,7 +96,15 @@ def sample(rng, size, limit):
     return np.sort(rng.choice(size, size=limit, replace=False))
 
 
-def sampled_domain(zone, xyz, ids, fields):
+def patch_category(name):
+    key = name.lower()
+    return next((col for term, col in (
+            ("fsi interface", 0), ("cooling", 1), ("inlet", 2), ("outlet", 3),
+            (" per ", 4)
+        ) if term in key), 5)
+
+
+def sampled_domain(zone, xyz, ids, fields, use_faces=False):
     solution = zone["FlowSolution"]
     if "GridLocation" in solution:
         location = bytes(solution["GridLocation/ data"][:]).strip(b"\x00 ")
@@ -101,14 +116,10 @@ def sampled_domain(zone, xyz, ids, fields):
         raise ValueError(f"Expected vertex fields for {zone.name}")
     patch = np.zeros((len(ids), 6), np.float32)
     for name, group in zone["ZoneBC"].items():
-        if not isinstance(group, h5py.Group) or "PointList" not in group:
+        if not isinstance(group, h5py.Group) or (not use_faces and "PointList" not in group):
             continue
-        indices = group["PointList/ data"][:].ravel() - 1
-        key = name.lower()
-        category = next((col for term, col in (
-            ("fsi interface", 0), ("cooling", 1), ("inlet", 2), ("outlet", 3),
-            (" per ", 4)
-        ) if term in key), 5)
+        indices = patch_vertices(zone, name, len(xyz), use_faces)
+        category = patch_category(name)
         patch[:, category] = np.maximum(patch[:, category], np.isin(ids, indices))
     return xyz[ids], patch, np.column_stack([var[:][ids] for var in variables])
 
@@ -153,17 +164,17 @@ def volume_map(source, target, neighbors, max_distance):
     return indices, np.divide(weights, total, out=np.zeros_like(weights), where=total > 0), distance[:, 0]
 
 
-def convert(cgns, dpf, condition, limits, rng, max_distance, neighbors):
+def convert(cgns, dpf, condition, limits, rng, max_distance, neighbors, use_faces=False):
     with h5py.File(cgns) as h5:
         f, t = (h5[f"Base/{name}"] for name in ("HPT_S1", "HPT_S1_Solid"))
         xyz_f, xyz_t = positions(f), positions(t)
-        pairs, interface_coverage = interface(f, t, xyz_f, xyz_t, rng, limits.get("interface"))
+        pairs, interface_coverage = interface(f, t, xyz_f, xyz_t, rng, limits.get("interface"), use_faces)
         ids_f, ids_t = (
             np.union1d(sample(rng, len(xyz), limits.get(domain)), paired)
             for xyz, domain, paired in zip((xyz_f, xyz_t), DOMAINS, pairs.T)
         )
-        xf, pf, yf = sampled_domain(f, xyz_f, ids_f, FLUID)
-        xt, pt, yt = sampled_domain(t, xyz_t, ids_t, ("Temperature",))
+        xf, pf, yf = sampled_domain(f, xyz_f, ids_f, FLUID, use_faces)
+        xt, pt, yt = sampled_domain(t, xyz_t, ids_t, ("Temperature",), use_faces)
     xm, ids_m, ym = structure(dpf, rng, limits.get("structural"))
     i, w, d = volume_map(xt, xm, neighbors, max_distance)
     return dict(

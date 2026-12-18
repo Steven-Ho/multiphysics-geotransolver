@@ -1,0 +1,59 @@
+seed: 42
+cpu_threads: 4
+data:
+  root: /data/hesc/Downloads/Data_TH
+  prepared: runs/data_th_isla_ori/prepared
+  geometries: [ORI]
+  splits:
+    train: [case001, case002, case003, case004, case005]
+    val: [case006]
+    test: [case007]
+  boundary_per_patch: 64
+  limits:
+    fluid: 32768
+    thermal: 32768
+    structural: 32768
+    interface: 4096
+  mapping_max_distance: 0.012
+  mapping_neighbors: 4
+schema:
+  origin: [0.45, 0.0, 0.36]
+  length_scale: 0.15
+  condition_scales: [3000000, 2000, 2000000, 1000, 1, 1, 1, 1, 1]
+  temperature_scale: 100
+  fields:
+    fluid: [VelocityX, VelocityY, VelocityZ, Pressure, Temperature, SpeciesDensity]
+    thermal: [Temperature]
+    structural: [S_eqv, EPEL_eqv]
+  units:
+    fluid: [m/s, m/s, m/s, Pa, K, kg/m^3]
+    thermal: [K]
+    structural: [Pa, '1']
+model:
+  backbone: isla
+  query_chunk_pairs: 65536
+  width: 48
+  heads: 4
+  depth: 2
+  slices:
+    fluid: 24
+    thermal: 16
+    structural: 16
+    volume: 16
+    interface: 8
+  coupling: cht
+loss:
+  fluid: 1
+  thermal: 1
+  structural: 1
+  interface_temperature: 0.05
+training:
+  epochs: 25
+  device: cuda
+  learning_rate: 0.001
+  output: runs/data_th_isla_ori/training
+inference:
+  device: cuda
+  checkpoint: runs/data_th_isla_ori/training/best.pt
+  split: test
+  output: runs/data_th_isla_ori/prediction

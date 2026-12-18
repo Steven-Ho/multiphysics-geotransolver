@@ -236,3 +236,24 @@ sbatch --job-name=mpgeo-ori-solids --gres=gpu:1 --cpus-per-task=4 \
 权重。可以用 `--domain thermal` 或 `--domain structural` 单独运行一个域，使用不同
 输出目录分别保留 CSV。要加入其他已导出的 MPGeo 模式，可传
 `--mpgeo-modes independent shared_mesh`。
+
+## MP-ISLA 单卡实验
+
+参见 [MP-ISLA V1 设计](docs/MP_ISLA_V1.md)。保留默认 GeoTransolver 入口。ISLA 使用专用预处理目录，旧 NPZ 需要重新 prepare。集群在仓库根目录执行，先验证小样本，再按实测资源调整正式作业时限和内存。
+
+```bash
+mkdir -p logs
+MP_RECIPE=data_th_isla_smoke sbatch scripts/cluster_smoke.sbatch
+
+# 确认冒烟作业通过后，三个单卡作业各自写入独立的 job_id 目录
+for mode in independent sequential cht; do
+  MP_RECIPE=data_th_isla_ori MP_COUPLING="$mode" MP_EPOCHS=25 \
+    sbatch --time=24:00:00 --mem=64G scripts/cluster_smoke.sbatch
+done
+```
+
+数据目录通过 MP_DATA_ROOT 覆盖。输出在 runs/cluster_smoke/<job_id>。核对 training/summary.json、prediction/ORI_case007.metrics.json 和对应 NPZ。默认脚本保留节点独占。可用 `MP_TEST_DEVICE=cuda python -m unittest discover -s tests -v` 运行合成测试，无需 Data_TH。
+
+首版采用宽度 48、两层、独立工况编码、直接笛卡尔输出，界面在每层切片前交换。骨干复用 turbine-surrogate Portable ISLA 的 PyTorch 切片和边界核，来源及许可证在 mpgeo/isla/。三域各自的 *_boundary 数组每行依次为面中心 xyz、单位法向、面积、六维类别。boundary_f/t 将配对顶点映射到各自一个相邻三角面，重复消息取平均。CFX 采用命名 TRI_3、QUAD_4 或 MIXED 面片及原始绕序，结构采用角点外表面。采样按每个 patch 至多 64 个随机面，再补足配对面。设 boundary_per_patch 为 null 可保留全部面，须先核验资源。切片按保留面的面积加权，采样会改变各区域相对权重。查询采用最近保留面中心的距离和法向，未计算闭合网格有符号距离。query_chunk_pairs 控制分块，单个查询仍需读取全部保留面。
+
+I0 independent 和 I1 sequential 的界面温差权重须设为 0，脚本自动处理。I0 导出映射温度用于诊断，结构分支不读取该值。I2 cht 默认启用预测温度和双向界面交换。I3 full 要求自备含 pressure_source、pressure_target、pressure_coefficients 的 NPZ，输入压力须已符合载荷基准。原始 Data_TH 转换不会生成该算子。I3 请直接使用预制目录和 train / predict 入口。首版仅验证直接联合训练，分阶段训练、Oracle、热流守恒、原生全网格和多卡性能仍属后续实验。

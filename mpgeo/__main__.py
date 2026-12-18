@@ -37,9 +37,14 @@ def prepare(config):
         if geometry not in selected or case not in groups:
             continue
         name = f"{geometry}_{case}.npz"
+        isla = config.get("model", {}).get("backbone") == "isla"
         arrays = convert(cgns, dpf, condition, options["limits"],
                          np.random.default_rng(config["seed"]), options["mapping_max_distance"],
-                         options.get("mapping_neighbors", 4))
+                         options.get("mapping_neighbors", 4), use_faces=isla)
+        if isla:
+            from .isla.surface import prepare_surfaces
+            prepare_surfaces(cgns, dpf, arrays, options.get("boundary_per_patch"),
+                             np.random.default_rng(config["seed"]))
         temp = destination / f"{geometry}_{case}.tmp.npz"
         np.savez(temp, **arrays)
         temp.replace(destination / name)
@@ -64,6 +69,15 @@ def datasets(config):
     return {group: [root / name for name in files] for group, files in groups.items()}
 
 
+def build_model(backbone="geo", **params):
+    if backbone == "isla":
+        from .isla.model import MultiPhysicsISLA
+        return MultiPhysicsISLA(**params)
+    if backbone != "geo":
+        raise ValueError(f"Unknown backbone {backbone}")
+    return CoupledModel(**params)
+
+
 def train(config):
     data = datasets(config)
     spec = config["schema"]
@@ -80,7 +94,10 @@ def train(config):
     inputs = {domain: example["x"][domain].shape[1] for domain in DOMAINS}
     outputs = {domain: len(spec["fields"][domain]) for domain in DOMAINS}
     params = {"inputs": inputs, "outputs": outputs, **config["model"]}
-    model = CoupledModel(**params).to(device)
+    model = build_model(**params).to(device)
+    if params.get("backbone") == "isla" and model.coupling in ("independent", "sequential"):
+        if config["loss"].get("interface_temperature", 0):
+            raise ValueError("Set interface_temperature to zero for I0/I1")
     trainable = sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
     del example
     if parallel.primary():
@@ -162,7 +179,7 @@ def predict(config):
     device = options["device"]
     state = torch.load(options["checkpoint"], map_location=device, weights_only=True)
     spec, stats = state["schema"], state["stats"]
-    model = CoupledModel(**state["params"]).to(device).eval()
+    model = build_model(**state["params"]).to(device).eval()
     output = Path(options["output"])
     output.mkdir(parents=True, exist_ok=True)
     groups = [Path(name) for name in options["cases"]] if options.get("cases") else datasets(config)[options["split"]]
@@ -191,7 +208,7 @@ def predict(config):
         mapped[~valid] = torch.nan
         arrays["structural_temperature_K"] = mapped.cpu().numpy()
         arrays["temperature_valid"] = valid.cpu().numpy()
-        if batch["pressure_map"] is not None:
+        if batch["pressure_map"] is not None and "force" in predicted:
             arrays["structural_force_N"] = predicted["force"].cpu().numpy()
         for key in ("heat_flux", "fluid_power", "thermal_power"):
             if key in predicted:

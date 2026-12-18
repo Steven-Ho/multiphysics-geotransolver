@@ -10,3 +10,6 @@ dependencies = ["numpy", "scipy", "h5py", "torch>=2.1", "PyYAML"]
 
 [tool.setuptools.packages.find]
 include = ["mpgeo*"]
+
+[tool.setuptools.package-data]
+"mpgeo.isla" = ["LICENSE.txt", "UPSTREAM.json"]
