@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "multiphysics-geotransolver"
 version = "0.1.0"
 requires-python = ">=3.10"
-dependencies = ["numpy", "scipy", "h5py", "torch>=2.1", "PyYAML"]
+dependencies = ["numpy", "scipy", "h5py", "torch>=2.1", "PyYAML", "matplotlib"]
 
 [tool.setuptools.packages.find]
 include = ["mpgeo*"]

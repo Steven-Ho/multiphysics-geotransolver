@@ -257,3 +257,7 @@ done
 首版采用宽度 48、两层、独立工况编码、直接笛卡尔输出，界面在每层切片前交换。骨干复用 turbine-surrogate Portable ISLA 的 PyTorch 切片和边界核，来源及许可证在 mpgeo/isla/。三域各自的 *_boundary 数组每行依次为面中心 xyz、单位法向、面积、六维类别。boundary_f/t 将配对顶点映射到各自一个相邻三角面，重复消息取平均。CFX 采用命名 TRI_3、QUAD_4 或 MIXED 面片及原始绕序，结构采用角点外表面。采样按每个 patch 至多 64 个随机面，再补足配对面。设 boundary_per_patch 为 null 可保留全部面，须先核验资源。切片按保留面的面积加权，采样会改变各区域相对权重。查询采用最近保留面中心的距离和法向，未计算闭合网格有符号距离。query_chunk_pairs 控制分块，单个查询仍需读取全部保留面。
 
 I0 independent 和 I1 sequential 的界面温差权重须设为 0，脚本自动处理。I0 导出映射温度用于诊断，结构分支不读取该值。I2 cht 默认启用预测温度和双向界面交换。I3 full 要求自备含 pressure_source、pressure_target、pressure_coefficients 的 NPZ，输入压力须已符合载荷基准。原始 Data_TH 转换不会生成该算子。I3 请直接使用预制目录和 train / predict 入口。首版仅验证直接联合训练，分阶段训练、Oracle、热流守恒、原生全网格和多卡性能仍属后续实验。
+
+## ORI 统一多物理场 Benchmark
+
+[实验矩阵、评分口径及集群运行步骤](docs/MULTIPHYSICS_BENCHMARK_V1.md)。在仓库根目录用 `bash scripts/submit_benchmark.sh runs/benchmark_ori/standard_01` 提交预处理、容量探针和 25 轮初筛。

@@ -1,0 +1,76 @@
+#!/bin/bash
+#SBATCH --job-name=mpbench
+#SBATCH --nodes=1
+#SBATCH --exclusive
+#SBATCH --gres=gpu:8
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=32
+#SBATCH --mem=0
+#SBATCH --time=24:00:00
+#SBATCH --get-user-env
+#SBATCH --output=logs/mpbench_%j.out
+#SBATCH --error=logs/mpbench_%j.err
+
+set -eo pipefail
+
+if [[ -n "${SLURM_JOB_ID:-}" ]]; then
+  module purge
+  module load "${MP_MODULE:-conda-py31010/3.10.10}"
+fi
+venv="${MP_VENV:-}"
+if [[ -z "$venv" && -n "${SLURM_JOB_ID:-}" && -z "${MP_PYTHON:-}" ]]; then
+  turbine_venv="${TURBINE_VENV:-$HOME/venvs/turbine-metax}"
+  if [[ -x "$turbine_venv/bin/python" ]]; then
+    venv="$turbine_venv"
+  fi
+fi
+if [[ -n "$venv" ]]; then
+  if [[ ! -r "$venv/bin/activate" || ! -x "$venv/bin/python" ]]; then
+    echo "Invalid Python virtual environment: $venv. Set MP_VENV to the environment directory." >&2
+    exit 2
+  fi
+  source "$venv/bin/activate"
+fi
+set -u
+
+if [[ -n "${MP_PYTHON:-}" ]]; then
+  python_command="$MP_PYTHON"
+elif [[ -n "$venv" ]]; then
+  python_command="$venv/bin/python"
+elif command -v python >/dev/null 2>&1; then
+  python_command=python
+else
+  python_command=python3
+fi
+if ! python_bin="$(command -v "$python_command")"; then
+  echo "Python interpreter '$python_command' not found. Set MP_VENV or MP_PYTHON to the cluster PyTorch environment." >&2
+  exit 2
+fi
+printf 'Python executable: %s\n' "$python_bin"
+
+export PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS="${MP_THREADS_PER_RANK:-4}"
+export MKL_NUM_THREADS="$OMP_NUM_THREADS"
+
+project_dir="${MP_PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$HOME/Projects/multiphysics-geotransolver}}"
+data_root="${MP_DATA_ROOT:-$HOME/Dataset/Data_TH}"
+cd "$project_dir"
+
+export MP_QUEUE="${SLURM_JOB_ID:-local-$$}-${SLURM_RESTART_COUNT:-0}"
+case "$1" in
+  screen)
+    srun --nodes="$SLURM_JOB_NUM_NODES" --ntasks="$SLURM_JOB_NUM_NODES" --ntasks-per-node=1 --kill-on-bad-exit=1 \
+      "$python_bin" -m mpgeo.benchmark "$@" --defer-report
+    ;;
+  core|probe|full)
+    export MASTER_ADDR
+    MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | sed -n '1p')
+    export MASTER_PORT=$((20000 + SLURM_JOB_ID % 20000))
+    srun --nodes="$SLURM_JOB_NUM_NODES" --ntasks="$SLURM_JOB_NUM_NODES" --ntasks-per-node=1 --kill-on-bad-exit=1 \
+      bash -c 'exec "$1" -m torch.distributed.run --nnodes="$SLURM_JOB_NUM_NODES" \
+        --nproc-per-node=8 --node-rank="$SLURM_NODEID" --master-addr="$MASTER_ADDR" \
+        --master-port="$MASTER_PORT" -m mpgeo.benchmark "${@:2}" --slot="$SLURM_ARRAY_TASK_ID"' \
+        launcher "$python_bin" "$@"
+    ;;
+  *) exec "$python_bin" -m mpgeo.benchmark "$@" --raw "$data_root" ;;
+esac

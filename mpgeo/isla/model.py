@@ -19,6 +19,7 @@ class Domain(nn.Module):
         self.basis = KernelBasis()
         self.head = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, outputs))
         self.pair_budget = pair_budget
+        self.recompute = True
 
     def start(self, surface, condition):
         return self.seed(torch.cat((surface, condition.expand(len(surface), -1)), -1))
@@ -30,11 +31,14 @@ class Domain(nn.Module):
                                       normals[None], directions, EPS, slices=True)
         return h[0], (state, self.reads[layer].sources(h[0]))
 
-    def read_chunk(self, x, surface, states):
+    def read_chunk(self, x, surface, states, nearest=None):
         # Sampled patches need not be closed. Use nearest retained centroid, no winding sign.
         q, r, normals = x[:, :3], surface[:, :3], surface[:, 3:6]
         with torch.no_grad():
-            distance, nearest = torch.cdist(q, r, compute_mode="donot_use_mm_for_euclid_dist").min(1)
+            if nearest is None:
+                distance, nearest = torch.cdist(q, r, compute_mode="donot_use_mm_for_euclid_dist").min(1)
+            else:
+                distance = (q - r[nearest]).norm(dim=1)
             normal = normals[nearest]
         basis = self.basis(q, normal, distance, r, normals)
         h = self.query(torch.cat((x, distance[:, None]), -1))
@@ -44,11 +48,17 @@ class Domain(nn.Module):
             h = h + read(h, sources, basis, surface[:, 6].log())
         return self.head(h)
 
-    def decode(self, x, surface, states):
+    def decode(self, x, surface, states, nearest=None):
         chunk = max(1, self.pair_budget // len(surface))
-        return torch.cat([checkpoint(self.read_chunk, part, surface, states, use_reentrant=False)
-                          if torch.is_grad_enabled() else self.read_chunk(part, surface, states)
-                          for part in x.split(chunk)])
+        pieces = []
+        for start in range(0, len(x), chunk):
+            ids = None if nearest is None else nearest[start:start + chunk]
+            args = (x[start:start + chunk], surface, states, ids)
+            if self.recompute and torch.is_grad_enabled():
+                pieces.append(checkpoint(self.read_chunk, *args, use_reentrant=False))
+            else:
+                pieces.append(self.read_chunk(*args))
+        return torch.cat(pieces)
 
 
 class Exchange(nn.Module):

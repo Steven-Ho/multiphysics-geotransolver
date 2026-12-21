@@ -1,0 +1,13 @@
+#!/bin/bash
+#SBATCH --job-name=mpbench-cpu
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=4
+#SBATCH --time=12:00:00
+#SBATCH --get-user-env
+#SBATCH --output=logs/mpbench_cpu_%j.out
+#SBATCH --error=logs/mpbench_cpu_%j.err
+set -euo pipefail
+case "$1" in
+  prepare|report) exec bash scripts/benchmark.sbatch "$@" ;;
+  *) exit 2 ;;
+esac
