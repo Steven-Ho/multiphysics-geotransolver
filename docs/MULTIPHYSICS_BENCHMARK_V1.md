@@ -74,3 +74,16 @@ bash scripts/submit_geo_tree.sh runs/benchmark_ori/standard_01
 - tree25 使用相同 I3 架构，各训练 25 轮。T0 为完整读取。T1 每次前向建树，θ=1。T2、T3、T4、T5 按工况和域缓存树，θ 依次为 0.25、0.5、1、2。T1 与 T4 比较缓存开销。以 T0 为精度与耗时参照。验证集选择配置，case007 仅作报告。
 - 第一阶段数据保留六类边界标签。按类别构建 KDTree，每叶最多 32 面，同类不同 patch 可能进入同一叶。近场展开，远场按面积聚合面中心、法向、Key 和 Value。缓存只存静态几何和查询索引，Key 和 Value 每次重新聚合。每个查询的最近面取自原始面表。查询按读取长度排序后分块，再恢复节点顺序。
 - 各阶段的 worker-*.log、history.json、summary.json 和报告均在同名子目录。tree25/efficiency.csv 额外记录 case006 在各自最佳权重下的单次前反向时间、实际平均及最大读取数量（不含填充）、相对完整读取的归一化输出和梯度误差。训练总时间包含首次构建树的成本。标准分块预算为 1048576，可通过 MP_PAIRS 调整。MP_STAGE_TIME 默认 24 小时。
+
+## Geo400 原生流体域推理
+
+在集群使用原 Standard 目录及同一版本 Data_TH。需要 manifest.json、prepared 下的 ORI_case006/007.npz 及 geo400 四组的 best.pt、settings.json、summary.json 和两个工况的预测 NPZ。
+
+```bash
+mkdir -p logs
+sbatch --job-name=geo-native scripts/benchmark.sbatch native runs/benchmark_ori/standard_01
+```
+
+一个独占八卡节点按原始节点顺序分片，跨卡归约每层 GALE 切片。复用训练时的归一化统计、采样边界面、传热节点和配对界面。仅流体体域扩展至 4,911,626 个节点。核对原始节点坐标、边界特征和标签，按原始 ID 重映射界面。评估 case006 验证和 case007 测试。输出在 geo400_native/<job_id>/。预留约 3 GiB 磁盘空间。
+
+fields.csv 的 sample_original 来自原采样预测，native_on_sample 为全网格前向在相同 ID 上的误差，native_remaining 为该工况采样集外节点误差，native_all 为完整网格误差。速度向量按三分量联合计算相对 L2，MAE 和 RMSE 使用向量误差的模。timing.csv 记录单次前向及汇总时间和各卡峰值中的最大值。每个模型、工况的 NPZ 含原生节点 ID、物理量名称和预测。complete.json 在评分完成后生成。

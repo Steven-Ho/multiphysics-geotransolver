@@ -62,6 +62,12 @@ case "$1" in
     srun --nodes="$SLURM_JOB_NUM_NODES" --ntasks="$SLURM_JOB_NUM_NODES" --ntasks-per-node=1 --kill-on-bad-exit=1 \
       "$python_bin" -m mpgeo.benchmark "$@" --defer-report
     ;;
+  native)
+    shift
+    if [[ "$SLURM_JOB_NUM_NODES" != 1 ]]; then exit 2; fi
+    exec "$python_bin" -m torch.distributed.run --standalone --nproc-per-node=8 \
+      -m mpgeo.benchmark.native "$@" --raw "$data_root"
+    ;;
   core|probe|full)
     export MASTER_ADDR
     MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | sed -n '1p')
