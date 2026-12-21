@@ -5,6 +5,7 @@ from torch import nn
 from .. import parallel
 from ..data_th import DOMAINS
 from ..model import GALE, Slicing, Attention, mlp, transfer
+from ..isla.tree import Tree
 from ..isla.model import Exchange, Domain as BoundaryDomain
 
 MAIN = ("0", "1", "3")
@@ -32,6 +33,8 @@ class Geo(nn.Module):
 class Benchmark(nn.Module):
     def __init__(self, name, width, pairs=1048576, recompute=True):
         super().__init__()
+        self.theta = 0.
+        self.cache_tree = False
         self.mode = name[1:]
         if name[0] not in "GI" or self.mode not in MODES:
             raise ValueError(name)
@@ -98,8 +101,21 @@ class Benchmark(nn.Module):
                         hidden[d], states[d], batch["measure"][d], d == "fluid" and parallel.active())
                     hidden[d] = block.decode(hidden[d], tokens, weights)
         if self.isla:
-            return {d: self.nets[d].decode(x, surface[d], states[d], batch["nearest"][d])
-                    for d, x in queries.items()}
+            outputs = {}
+            for d, x in queries.items():
+                tree = None
+                net = self.nets[d]
+                if self.theta:
+                    key = (d, self.theta, net.pair_budget)
+                    cache = batch.setdefault("trees", {})
+                    tree = cache.get(key) if self.cache_tree else None
+                    if tree is None:
+                        tree = Tree(surface[d], x[:, :3].detach(), self.theta, net.pair_budget)
+                        if self.cache_tree:
+                            cache[key] = tree
+                    batch.setdefault("reads", {})[d] = (tree.mean, tree.maximum)
+                outputs[d] = net.decode(x, surface[d], states[d], batch["nearest"][d], tree)
+            return outputs
         return {d: self.nets[d].head(hidden[d]) for d in queries}
 
     def forward(self, batch):

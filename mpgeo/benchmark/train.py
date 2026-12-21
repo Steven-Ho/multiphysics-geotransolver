@@ -26,13 +26,56 @@ def score(model, batch, stats, spec, training):
                      {"interface_temperature": penalty})
 
 
+def read_diagnostics(model, batch, stats, spec, device):
+    """Compare one validation pass against dense reads at identical trained weights."""
+    def measure():
+        model.zero_grad(set_to_none=True)
+        sync(device)
+        start = perf_counter()
+        out = model(batch)
+        loss = objective(out, batch, stats, spec, {"interface_temperature": .05})
+        sync(device)
+        forward = perf_counter() - start
+        start = perf_counter()
+        loss.backward()
+        sync(device)
+        backward = perf_counter() - start
+        gradient = torch.cat([p.grad.flatten() for p in model.parameters() if p.grad is not None])
+        return {k: v.detach() for k, v in out.items()}, gradient, forward, backward
+
+    def relative(y, ref):
+        return ((y - ref).norm() / ref.norm().clamp_min(1e-12)).item()
+
+    approx, grad, forward, backward = measure()
+    theta = model.theta
+    model.theta = 0.
+    exact, reference, _, _ = measure()
+    model.theta = theta
+    metrics = dict(forward_seconds=forward, backward_seconds=backward,
+                   gradient_relative_l2=relative(grad, reference))
+    for d, values in approx.items():
+        n = len(batch["boundary"][d])
+        avg, peak = batch.get("reads", {}).get(d, (n, n))
+        metrics[d + "_faces"] = n
+        metrics[d + "_avg_reads"] = avg
+        metrics[d + "_max_reads"] = peak
+        metrics[d + "_normalized_relative_l2"] = relative(values, exact[d])
+    model.zero_grad(set_to_none=True)
+    return metrics
+
+
 def train(root, stage, name, epochs, device, pairs, recompute, probe=False):
     manifest = json.loads((root / "manifest.json").read_text())
     spec, stats = manifest["config"]["schema"], manifest["stats"]
-    width, count = match(name)
+    architecture = "I3" if stage == "tree25" else name
+    width, count = match(architecture)
     torch.manual_seed(42)
     rng = random.Random(42)
-    model = Benchmark(name, width, pairs, recompute).to(device)
+    model = Benchmark(architecture, width, pairs, recompute).to(device)
+    if stage == "tree25":
+        index = int(name[1:])
+        model.theta = (0., 1., .25, .5, 1., 2.)[index]
+        model.cache_tree = index >= 2
     data = read(root, manifest, device, model.isla)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
@@ -41,6 +84,8 @@ def train(root, stage, name, epochs, device, pairs, recompute, probe=False):
     run.mkdir(exist_ok=True, parents=True)
     settings = dict(ranks=parallel.size(), name=name, width=width, pairs=pairs, recompute=recompute, epochs=epochs,
                     checks=manifest["checks"], probe=probe)
+    if stage == "tree25":
+        settings.update(theta=model.theta, cached=model.cache_tree)
     if (run / "settings.json").exists():
         if json.loads((run / "settings.json").read_text()) != settings:
             raise ValueError(f"Changed settings, use a fresh run directory for {name}")
@@ -118,6 +163,9 @@ def train(root, stage, name, epochs, device, pairs, recompute, probe=False):
                   peak_bytes=parallel.max_allocated(device))
     model.load_state_dict(torch.load(run / "best.pt", map_location=device, weights_only=True)["state"])
     model.eval()
+    if stage == "tree25":
+        result.update(theta=model.theta, cached=model.cache_tree)
+        result.update(read_diagnostics(model, data["val"][0], stats, spec, device))
     if not probe:
         with torch.no_grad():
             for batch in sum(data.values(), []):

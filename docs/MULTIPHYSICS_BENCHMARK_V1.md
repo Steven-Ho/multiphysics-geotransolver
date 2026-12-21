@@ -59,3 +59,18 @@ bash scripts/submit_benchmark.sh "$full" full "$run"
 screen 依次提交预处理、探针、初筛、汇总。其他阶段也按 afterok 依赖生成报告。核心数组下标 0–5 对应 G0、I0、G1、I1、G3、I3。全网格数组下标 0、1 对应 G、I 的验证集优胜者。可用 MP_SCREEN_NODES、MP_CORE_NODES、MP_CORE_PARALLEL、MP_FULL_NODES 和 MP_PROBE_NODES 调整资源。双节点单模型主实验可用 MP_CORE_NODES=2 MP_CORE_PARALLEL=3 保持峰值 48 卡，先用 MP_PROBE_NODES=2 测试。MP_PAIRS 控制每块查询对数，默认 1048576。单次查询仍需读取全部保留面。按实测调整 MP_SCREEN_TIME、MP_CORE_TIME、MP_FULL_TIME。
 
 同一阶段中断后以相同参数重新提交，恢复最近完整轮次，跳过已有 summary.json 的组。一次只运行一个同名阶段。各组输出 history.json、best.pt、last.pt、summary.json 与预测。阶段目录输出 REPORT.md、fields.csv、response.csv、interface.csv、efficiency.csv、pod_ranks.csv 和收敛及投影图。可用 python -m mpgeo.benchmark report "$run" --stage core 重建报告。场表使用七工况相同节点 ID、坐标差不超过 1 μm、标签有效的交集。界面另列有效配对数。差场使用 001−005、006−002、007−背压最近训练工况。单域参考每域单独分配约 50 万参数，G0/I0 三域合计约 50 万。
+
+## 第二阶段并行实验 Geo400 与 Tree25
+
+所有 GPU 实验在 Slurm 集群运行。复用第一阶段 Standard 的 manifest.json 和 prepared 目录。两个训练作业分别独占一个八卡节点，每个模型用一张卡。Geo400 同时运行四个模型，Tree25 同时运行六个模型。两组无相互依赖，各自以 afterok 触发 CPU 报告。作业排队由集群调度决定。
+
+```bash
+cd ~/Projects/multiphysics-geotransolver
+git pull --ff-only
+bash scripts/submit_geo_tree.sh runs/benchmark_ori/standard_01
+```
+
+- geo400 训练 G0、G1、G3、Glocal 各 400 轮。从 seed 42 初始化，按 400 轮重新计算预热和余弦调度。
+- tree25 使用相同 I3 架构，各训练 25 轮。T0 为完整读取。T1 每次前向建树，θ=1。T2、T3、T4、T5 按工况和域缓存树，θ 依次为 0.25、0.5、1、2。T1 与 T4 比较缓存开销。以 T0 为精度与耗时参照。验证集选择配置，case007 仅作报告。
+- 第一阶段数据保留六类边界标签。按类别构建 KDTree，每叶最多 32 面，同类不同 patch 可能进入同一叶。近场展开，远场按面积聚合面中心、法向、Key 和 Value。缓存只存静态几何和查询索引，Key 和 Value 每次重新聚合。每个查询的最近面取自原始面表。查询按读取长度排序后分块，再恢复节点顺序。
+- 各阶段的 worker-*.log、history.json、summary.json 和报告均在同名子目录。tree25/efficiency.csv 额外记录 case006 在各自最佳权重下的单次前反向时间、实际平均及最大读取数量（不含填充）、相对完整读取的归一化输出和梯度误差。训练总时间包含首次构建树的成本。标准分块预算为 1048576，可通过 MP_PAIRS 调整。MP_STAGE_TIME 默认 24 小时。

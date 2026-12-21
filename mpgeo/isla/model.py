@@ -31,7 +31,7 @@ class Domain(nn.Module):
                                       normals[None], directions, EPS, slices=True)
         return h[0], (state, self.reads[layer].sources(h[0]))
 
-    def read_chunk(self, x, surface, states, nearest=None):
+    def read_chunk(self, x, surface, states, nearest=None, ids=None):
         # Sampled patches need not be closed. Use nearest retained centroid, no winding sign.
         q, r, normals = x[:, :3], surface[:, :3], surface[:, 3:6]
         with torch.no_grad():
@@ -40,25 +40,34 @@ class Domain(nn.Module):
             else:
                 distance = (q - r[nearest]).norm(dim=1)
             normal = normals[nearest]
+        if ids is not None:
+            r, normals = r[ids], normals[ids]
         basis = self.basis(q, normal, distance, r, normals)
         h = self.query(torch.cat((x, distance[:, None]), -1))
         directions = q.new_empty(1, len(q), 0, 3)
         for block, read, (state, sources) in zip(self.blocks, self.reads, states):
             h = block.read(h[None], state, q[None], normal[None], directions, EPS)[0]
-            h = h + read(h, sources, basis, surface[:, 6].log())
+            h = h + read(h, sources, basis, surface[:, 6].log(), ids)
         return self.head(h)
 
-    def decode(self, x, surface, states, nearest=None):
-        chunk = max(1, self.pair_budget // len(surface))
+    def decode(self, x, surface, states, nearest=None, tree=None):
+        if tree is not None:
+            states = tree.extend(states)
+            surface = tree.geometry
+            blocks = tree.blocks
+        else:
+            chunk = max(1, self.pair_budget // len(surface))
+            blocks = ((slice(i, i + chunk), None) for i in range(0, len(x), chunk))
         pieces = []
-        for start in range(0, len(x), chunk):
-            ids = None if nearest is None else nearest[start:start + chunk]
-            args = (x[start:start + chunk], surface, states, ids)
+        for rows, ids in blocks:
+            args = (x[rows], surface, states, None if nearest is None else nearest[rows],
+                    None if ids is None else ids.long())
             if self.recompute and torch.is_grad_enabled():
                 pieces.append(checkpoint(self.read_chunk, *args, use_reentrant=False))
             else:
                 pieces.append(self.read_chunk(*args))
-        return torch.cat(pieces)
+        output = torch.cat(pieces)
+        return output if tree is None else output[tree.restore]
 
 
 class Exchange(nn.Module):

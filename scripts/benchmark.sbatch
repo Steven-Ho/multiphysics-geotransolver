@@ -58,7 +58,7 @@ cd "$project_dir"
 
 export MP_QUEUE="${SLURM_JOB_ID:-local-$$}-${SLURM_RESTART_COUNT:-0}"
 case "$1" in
-  screen)
+  screen|geo400|tree25)
     srun --nodes="$SLURM_JOB_NUM_NODES" --ntasks="$SLURM_JOB_NUM_NODES" --ntasks-per-node=1 --kill-on-bad-exit=1 \
       "$python_bin" -m mpgeo.benchmark "$@" --defer-report
     ;;

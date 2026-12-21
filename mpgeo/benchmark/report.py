@@ -162,7 +162,7 @@ def report(root, stage, names):
         error = "—" if r["relative_l2"] is None else f"{r['relative_l2']:.2%}"
         lines.append(f"|{r['model']}|{r['domain']}|{r['field']}|{r['nodes']}|{error}|{r['mae']:.5g}|")
     for d, k in (("thermal", 0), ("structural", 0), ("fluid", 4)):
-        main = [n for n in names if n[1:] in ("0", "1", "3")]
+        main = list(names) if stage in ("geo400", "tree25") else [n for n in names if n[1:] in ("0", "1", "3")]
         valid = np.flatnonzero(np.isfinite(estimates["mean"][d][:, k]))
         ids = valid[::max(1, len(valid)//30000)]
         xyz = target[d+"_xyz"][ids]

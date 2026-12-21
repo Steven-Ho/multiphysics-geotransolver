@@ -47,7 +47,7 @@ def run_workers(args, names):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("phase", choices=("prepare", "probe", "screen", "core", "full", "report"))
+    parser.add_argument("phase", choices=("prepare", "probe", "screen", "core", "full", "geo400", "tree25", "report"))
     parser.add_argument("root", type=Path)
     parser.add_argument("--raw", type=Path, default=Path.home() / "Dataset/Data_TH")
     parser.add_argument("--size", choices=("standard", "small", "full"), default="standard")
@@ -59,7 +59,7 @@ def main():
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--slot", type=int, help="one distributed model per Slurm array index")
     parser.add_argument("--defer-report", action="store_true")
-    parser.add_argument("--stage", choices=("screen", "core", "full"), default="screen")
+    parser.add_argument("--stage", choices=("screen", "core", "full", "geo400", "tree25"), default="screen")
     args = parser.parse_args()
     if args.phase == "prepare":
         create(args.root, args.raw, args.size)
@@ -71,14 +71,18 @@ def main():
         if not args.source or json.loads((args.root / "manifest.json").read_text())["size"] != "full":
             parser.error("full requires a full dataset and --source standard_run")
         names = winners(args.source)
+    elif stage == "geo400":
+        names = ["G0", "G1", "G3", "Glocal"]
+    elif stage == "tree25":
+        names = [f"T{i}" for i in range(6)]
     elif stage == "probe":
         names = ["G3", "I3"]
     else:
         modes = MODES if stage == "screen" else MAIN
         names = [family + mode for mode in modes for family in "GI"]
-    epochs = args.epochs or (25 if stage == "screen" else 400)
+    epochs = args.epochs or (25 if stage in ("screen", "tree25") else 400)
     if args.slot is not None:
-        if stage == "screen" or args.slot not in range(len(names)):
+        if stage in ("screen", "geo400", "tree25") or args.slot not in range(len(names)):
             parser.error("slot requires a valid probe, core or full model index")
         with parallel.runtime(args.device) as local:
             train(args.root, stage, names[args.slot], 1 if stage == "probe" else epochs,
