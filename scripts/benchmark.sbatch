@@ -70,8 +70,8 @@ case "$1" in
     ;;
   isla-parity-reference)
     shift
-    export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES%%,*}"
-    exec "$python_bin" -m mpgeo.benchmark.isla_parity "$@"
+    exec srun --nodes=1 --ntasks=1 --gres=gpu:1 --kill-on-bad-exit=1 \
+      "$python_bin" -m mpgeo.benchmark.isla_parity "$@" --device cuda:0
     ;;
   isla-parity)
     shift
