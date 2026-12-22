@@ -64,11 +64,12 @@ def read_diagnostics(model, batch, stats, spec, device):
     return metrics
 
 
-def train(root, stage, name, epochs, device, pairs, recompute, probe=False, performance_output=None):
+def train(root, stage, name, epochs, device, pairs, recompute, probe=False, performance_output=None, formal_output=None):
     manifest = json.loads((root / "manifest.json").read_text())
     spec, stats = manifest["config"]["schema"], manifest["stats"]
     performance = performance_output is not None
-    architecture = name.split("-")[0] if performance else ("I3" if stage == "tree25" else name)
+    sharded_tree = performance or formal_output is not None
+    architecture = name.split("-")[0] if sharded_tree else ("I3" if stage == "tree25" else name)
     width, count = match(architecture)
     torch.manual_seed(42)
     rng = random.Random(42)
@@ -77,15 +78,15 @@ def train(root, stage, name, epochs, device, pairs, recompute, probe=False, perf
         index = int(name[1:])
         model.theta = (0., 1., .25, .5, 1., 2.)[index]
         model.cache_tree = index >= 2
-    if performance:
+    if sharded_tree:
         from .isla_parity import prepare_batch
         from .data import digest
 
         model.theta = {"T4": 1., "T5": 2.}[name.split("-")[1]]
         model.cache_tree = True
-        model.profile_tree = True
+        model.profile_tree = performance
         data = {}
-        for phase in ("train", "val"):
+        for phase in (("train", "val") if performance else ("train", "val", "test")):
             data[phase] = []
             for filename in manifest["splits"][phase]:
                 path = root / "prepared" / filename
@@ -99,11 +100,11 @@ def train(root, stage, name, epochs, device, pairs, recompute, probe=False, perf
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=.001, weight_decay=.0001)
-    run = (performance_output if performance else root / stage) / name
+    run = (performance_output or formal_output or root / stage) / name
     run.mkdir(exist_ok=True, parents=True)
     settings = dict(ranks=parallel.size(), name=name, width=width, pairs=pairs, recompute=recompute, epochs=epochs,
                     checks=manifest["checks"], probe=probe)
-    if stage == "tree25" or performance:
+    if stage == "tree25" or sharded_tree:
         settings.update(theta=model.theta, cached=model.cache_tree)
     if (run / "settings.json").exists():
         if json.loads((run / "settings.json").read_text()) != settings:
@@ -198,6 +199,10 @@ def train(root, stage, name, epochs, device, pairs, recompute, probe=False, perf
             torch.save(dict(name=name, width=width, epoch=epoch, state=model.state_dict()),
                        run / "best.tmp")
             (run / "best.tmp").replace(run / "best.pt")
+        if formal_output is not None and epoch in (25, 100, 200, 400):
+            torch.save(dict(name=name, width=width, epoch=epoch, state=model.state_dict()),
+                       run / "milestone.tmp")
+            (run / "milestone.tmp").replace(run / f"epoch-{epoch}.pt")
         torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
                         history=history, best=best, best_epoch=best_epoch), run / "last.tmp")
         (run / "last.tmp").replace(run / "last.pt")
@@ -209,6 +214,8 @@ def train(root, stage, name, epochs, device, pairs, recompute, probe=False, perf
     result = dict(ranks=parallel.size(), gpu_hours=parallel.size()*row["seconds"]/3600, name=name, width=width, parameters=count, best_epoch=best_epoch,
                   validation=best, train_seconds=row["seconds"], pairs=pairs, recompute=recompute,
                   peak_bytes=parallel.max_allocated(device))
+    if formal_output is not None:
+        result.update(theta=model.theta, cached=True, epochs=len(history), updates=row["steps"])
     if performance:
         steady = [row["epoch_seconds"] for row in history[1:]]
         result.update(theta=model.theta, epochs=len(history), updates=row["steps"],
@@ -232,6 +239,8 @@ def train(root, stage, name, epochs, device, pairs, recompute, probe=False, perf
                 out = model(batch)
                 if parallel.active():
                     out["fluid"] = parallel.gather_fluid(out["fluid"], batch["fluid_size"])
+                    for domain, (total, _) in batch.get("query_shards", {}).items():
+                        out[domain] = parallel.gather_fluid(out[domain], total)
                 sync(device)
                 if not parallel.primary():
                     continue

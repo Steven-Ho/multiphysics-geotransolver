@@ -40,15 +40,25 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--slot", type=int, choices=range(len(NAMES)))
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--formal", action="store_true", help="Train for 400 epochs and report scores")
     args = parser.parse_args()
     if args.slot is None:
-        report(args.output, args.root)
+        if args.formal:
+            from .report import report as field_report
+
+            field_report(args.root, args.output.resolve(), NAMES)
+        else:
+            report(args.output, args.root)
         return
     with parallel.runtime(args.device) as device:
         if torch.device(device).type == "cuda" and parallel.size() != 16:
             raise ValueError("Performance measurement requires 16 GPU ranks")
-        train(args.root, "isla-perf", NAMES[args.slot], 5, torch.device(device),
-              1048576, True, performance_output=args.output)
+        if args.formal:
+            train(args.root, "isla400", NAMES[args.slot], 400, torch.device(device),
+                  1048576, True, formal_output=args.output)
+        else:
+            train(args.root, "isla-perf", NAMES[args.slot], 5, torch.device(device),
+                  1048576, True, performance_output=args.output)
 
 
 if __name__ == "__main__":
