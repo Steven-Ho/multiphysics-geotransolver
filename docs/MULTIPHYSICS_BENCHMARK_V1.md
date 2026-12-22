@@ -92,3 +92,10 @@ fields.csv 的 sample_original 来自原采样预测，native_on_sample 为全�
 
 在集群仓库根目录运行 `bash scripts/submit_isla_parity.sh runs/benchmark_ori/standard_01`。
 θ=1 和 θ=2 独立提交。每个双节点 16 卡作业依赖同 θ 的单卡参考作业。均使用独占节点、I3、原 Standard 数据、seed 42 和前三个训练工况各一次 AdamW 更新。测试三域预测、含界面项的损失、裁剪前梯度、更新后参数和参数增量。温度映射前使用可微全局归约重组传热预测，结构温度切片在全局归约。边界编码和界面隐状态在各 rank 复制。结果位于提交脚本打印的目录，回传两个 JSON 即可。超过任一阈值会写出诊断并使对应作业失败。
+
+### ISLA 第二阶段性能测试
+
+在集群仓库根目录运行 `bash scripts/submit_isla_perf.sh runs/benchmark_ori/standard_01`。
+复用 Standard 数据及 Tree25 的单卡计时。数组运行 I0、I1、I3、Ilocal 与 θ=1、2 的组合，各 5 轮、25 次更新。每组独占两节点 16 卡，默认八组并发。可用 MP_ISLA_PERF_PARALLEL 调整数组并发数。数组成功后自动生成 CPU 汇总，回传提交脚本打印目录中的 performance.csv、各组 history.json 和 summary.json。
+
+首轮与第 2–5 轮分开计时。各计时分项取对应 rank 的最大值，分项可能来自不同 rank。显式梯度归约单独计时，损失、界面、温度映射及体场切片中的通信计入各自前反向。轮次计时包含训练和验证，排除检查点写盘。性能模式会同步设备以分段计时，外推 400 轮仅作资源估算。只有 I3 的两组有匹配的 Tree25 单卡速度参考，单卡历史计时和本轮分段计时存在口径差异。

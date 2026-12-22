@@ -73,7 +73,9 @@ case "$1" in
     exec srun --nodes=1 --ntasks=1 --gres=gpu:1 --kill-on-bad-exit=1 \
       "$python_bin" -m mpgeo.benchmark.isla_parity "$@" --device cuda:0
     ;;
-  isla-parity)
+  isla-parity|isla-perf)
+    entry="mpgeo.benchmark.isla_${1#isla-}"
+    if [[ "$1" == isla-perf ]]; then set -- "$@" --slot "$SLURM_ARRAY_TASK_ID"; fi
     shift
     export MASTER_ADDR
     MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | sed -n '1p')
@@ -81,7 +83,11 @@ case "$1" in
     srun --nodes=2 --ntasks=2 --ntasks-per-node=1 --kill-on-bad-exit=1 \
       bash -c 'exec "$1" -m torch.distributed.run --nnodes=2 --nproc-per-node=8 \
         --node-rank="$SLURM_NODEID" --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
-        -m mpgeo.benchmark.isla_parity "${@:2}"' launcher "$python_bin" "$@"
+        -m "$2" "${@:3}"' launcher "$python_bin" "$entry" "$@"
+    ;;
+  isla-perf-report)
+    shift
+    exec "$python_bin" -m mpgeo.benchmark.isla_perf "$@"
     ;;
   core|probe|full)
     export MASTER_ADDR

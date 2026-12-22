@@ -1,4 +1,6 @@
 """Matched Data_TH models with a common interface and structural conditioning."""
+from time import perf_counter
+
 import torch
 from torch import nn
 
@@ -35,6 +37,8 @@ class Benchmark(nn.Module):
         super().__init__()
         self.theta = 0.
         self.cache_tree = False
+        self.profile_tree = False
+        self.tree_build_seconds = 0.
         self.mode = name[1:]
         if name[0] not in "GI" or self.mode not in MODES:
             raise ValueError(name)
@@ -110,7 +114,15 @@ class Benchmark(nn.Module):
                     cache = batch.setdefault("trees", {})
                     tree = cache.get(key) if self.cache_tree else None
                     if tree is None:
+                        if self.profile_tree:
+                            if x.is_cuda:
+                                torch.cuda.synchronize(x.device)
+                            start = perf_counter()
                         tree = Tree(surface[d], x[:, :3].detach(), self.theta, net.pair_budget)
+                        if self.profile_tree:
+                            if x.is_cuda:
+                                torch.cuda.synchronize(x.device)
+                            self.tree_build_seconds += perf_counter() - start
                         if self.cache_tree:
                             cache[key] = tree
                     batch.setdefault("reads", {})[d] = (tree.mean, tree.maximum)
