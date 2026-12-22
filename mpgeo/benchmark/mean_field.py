@@ -23,7 +23,7 @@ from .report import table
 NAMES = [f"{family}{variant}" for family in "GI" for variant in "ABC"]
 
 
-def prepare(root, output, raw, heldout=32768):
+def prepare(root, output, raw, heldout=32768, max_supervised=None):
     manifest = json.loads((root / "manifest.json").read_text())
     names = manifest["splits"]["train"]
     paths = {f"ORI_{case}.npz": path for geo, case, path, _, _ in discover(raw) if geo == "ORI"}
@@ -43,9 +43,13 @@ def prepare(root, output, raw, heldout=32768):
             if not targets:
                 available = np.ones(len(xyz), dtype=bool)
                 available[rows] = False
-                extra = np.sort(np.random.default_rng(42).choice(
-                    np.flatnonzero(available), heldout, replace=False))
-                ids = np.concatenate((rows, extra))
+                rng = np.random.default_rng(42)
+                extra_train = 0 if max_supervised is None else max_supervised - len(rows)
+                if extra_train < 0:
+                    raise ValueError("Supervision budget smaller than fixed context")
+                selected = rng.choice(np.flatnonzero(available), heldout + extra_train, replace=False)
+                extra = np.sort(selected[:heldout])
+                ids = np.concatenate((rows, selected[heldout:], extra))
             coords, features, values = sampled_domain(zone, xyz, ids, FLUID, use_faces=True)
         with np.load(root / "prepared" / name) as sample:
             native = sample["fluid_id"] - 1
@@ -73,7 +77,8 @@ def prepare(root, output, raw, heldout=32768):
         raise ValueError("Incomplete mean-field labels")
     temporary = output / "data.tmp.npz"
     np.savez(temporary, x=x.astype("f4"), y=target.astype("f4"), ids=ids+1,
-             boundary=boundary, condition=condition, context_nodes=len(rows))
+             boundary=boundary, condition=condition, context_nodes=len(rows),
+             supervised_nodes=len(ids)-heldout)
     temporary.replace(output / "data.npz")
 
 
@@ -171,22 +176,22 @@ def run(root, output, name, device, epochs):
     torch.save(model.state_dict(), folder / "final.pt")
 
 
-def report(output):
+def report(output, names=NAMES):
     import csv
     import tarfile
 
     rows = []
-    for name in NAMES:
+    for name in names:
         with (output / name / "fields.csv").open() as stream:
             rows.extend(csv.DictReader(stream))
     table(output / "fields.csv", rows)
     table(output / "capacity.csv", [json.loads((output / name / "summary.json").read_text())
-                                    for name in NAMES])
+                                    for name in names])
     archive = output.parent / (output.name + ".tar.gz")
     temporary = archive.with_suffix(".tmp")
     with tarfile.open(temporary, "w:gz") as bundle:
         files = [output / k for k in ("fields.csv", "capacity.csv")]
-        files.extend(output / name / k for name in NAMES
+        files.extend(output / name / k for name in names
                      for k in ("history.json", "summary.json", "fields.csv"))
         for path in files:
             bundle.add(path, arcname=path.relative_to(output.parent), recursive=False)

@@ -62,6 +62,35 @@ case "$1" in
     srun --nodes="$SLURM_JOB_NUM_NODES" --ntasks="$SLURM_JOB_NUM_NODES" --ntasks-per-node=1 --kill-on-bad-exit=1 \
       "$python_bin" -m mpgeo.benchmark "$@" --defer-report
     ;;
+  mean-scale)
+    root=$2
+    out=$3
+    family=$4
+    shift 4
+    if [[ "${1:-}" == --probe ]]; then
+      designs=(524288-128 131072-256)
+    else
+      designs=(36831-128 131072-128 524288-128 131072-64 131072-256)
+    fi
+    pids=()
+    for design in "${designs[@]}"; do
+      model="$family-$design"
+      suffix=train
+      if [[ "${1:-}" == --probe ]]; then suffix=probe; fi
+      srun --exact --exclusive --nodes=1 --ntasks=1 --cpus-per-task=4 --gres=gpu:1 \
+        "$python_bin" -m mpgeo.benchmark.mean_scale train "$root" "$out" --model "$model" "$@" \
+        > "$out/$model.$suffix.log" 2>&1 &
+      pids+=("$!")
+    done
+    status=0
+    for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+    exit "$status"
+    ;;
+  mean-scale-prepare|mean-scale-report)
+    phase=${1#mean-scale-}
+    shift
+    exec "$python_bin" -m mpgeo.benchmark.mean_scale "$phase" "$@" --raw "$data_root"
+    ;;
   mean-field)
     shift
     pids=()
