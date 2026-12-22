@@ -68,6 +68,21 @@ case "$1" in
     exec "$python_bin" -m torch.distributed.run --standalone --nproc-per-node=8 \
       -m mpgeo.benchmark.native "$@" --raw "$data_root"
     ;;
+  isla-parity-reference)
+    shift
+    export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES%%,*}"
+    exec "$python_bin" -m mpgeo.benchmark.isla_parity "$@"
+    ;;
+  isla-parity)
+    shift
+    export MASTER_ADDR
+    MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | sed -n '1p')
+    export MASTER_PORT=$((20000 + SLURM_JOB_ID % 20000))
+    srun --nodes=2 --ntasks=2 --ntasks-per-node=1 --kill-on-bad-exit=1 \
+      bash -c 'exec "$1" -m torch.distributed.run --nnodes=2 --nproc-per-node=8 \
+        --node-rank="$SLURM_NODEID" --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+        -m mpgeo.benchmark.isla_parity "${@:2}"' launcher "$python_bin" "$@"
+    ;;
   core|probe|full)
     export MASTER_ADDR
     MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | sed -n '1p')

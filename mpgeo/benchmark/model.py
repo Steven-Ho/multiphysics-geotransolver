@@ -127,13 +127,17 @@ class Benchmark(nn.Module):
         tokens = None
         if self.use_temperature:
             temperature = batch["truth_temperature"] if self.mode == "oracle" else result["thermal"]
+            shards = batch.get("query_shards", {})
+            if "thermal" in shards:
+                temperature = parallel.gather_queries(temperature, *shards["thermal"])
             ids, weights = batch["temperature_map"]
             mapped = transfer(temperature, ids, weights)
             valid = weights.sum(1, keepdim=True) > 0
             q = torch.cat((q, mapped, valid.to(mapped)), 1)
             if self.mode != "local":
                 inputs = torch.cat((q[:, :3], q[:, -2:]), 1)
-                tokens, _ = self.volume(self.volume_seed(inputs), batch["measure"]["structural"])
+                tokens, _ = self.volume(self.volume_seed(inputs), batch["measure"]["structural"],
+                                        "structural" in shards)
         result.update(self.group(batch, {"structural": q}, tokens))
         return result
 

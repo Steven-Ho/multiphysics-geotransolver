@@ -87,3 +87,8 @@ sbatch --job-name=geo-native scripts/benchmark.sbatch native runs/benchmark_ori/
 一个独占八卡节点按原始节点顺序分片，跨卡归约每层 GALE 切片。复用训练时的归一化统计、采样边界面、传热节点和配对界面。仅流体体域扩展至 4,911,626 个节点。核对原始节点坐标、边界特征和标签，按原始 ID 重映射界面。评估 case006 验证和 case007 测试。输出在 geo400_native/<job_id>/。预留约 3 GiB 磁盘空间。
 
 fields.csv 的 sample_original 来自原采样预测，native_on_sample 为全网格前向在相同 ID 上的误差，native_remaining 为该工况采样集外节点误差，native_all 为完整网格误差。速度向量按三分量联合计算相对 L2，MAE 和 RMSE 使用向量误差的模。timing.csv 记录单次前向及汇总时间和各卡峰值中的最大值。每个模型、工况的 NPZ 含原生节点 ID、物理量名称和预测。complete.json 在评分完成后生成。
+
+## ISLA 双节点数值一致性
+
+在集群仓库根目录运行 `bash scripts/submit_isla_parity.sh runs/benchmark_ori/standard_01`。
+θ=1 和 θ=2 独立提交。每个双节点 16 卡作业依赖同 θ 的单卡参考作业。均使用独占节点、I3、原 Standard 数据、seed 42 和前三个训练工况各一次 AdamW 更新。测试三域预测、含界面项的损失、裁剪前梯度、更新后参数和参数增量。温度映射前使用可微全局归约重组传热预测，结构温度切片在全局归约。边界编码和界面隐状态在各 rank 复制。结果位于提交脚本打印的目录，回传两个 JSON 即可。超过任一阈值会写出诊断并使对应作业失败。

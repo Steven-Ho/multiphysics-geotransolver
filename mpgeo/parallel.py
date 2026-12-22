@@ -102,3 +102,11 @@ def max_allocated(device):
     if active():
         dist.all_reduce(peak, op=dist.ReduceOp.MAX)
     return peak.item()
+
+
+def gather_queries(local, total, selection):
+    """Reassemble a contiguous query shard with gradient propagation."""
+    if not active():
+        return local
+    padded = torch.nn.functional.pad(local, (0, 0, selection.start, total - selection.stop))
+    return sum_replicated(padded)

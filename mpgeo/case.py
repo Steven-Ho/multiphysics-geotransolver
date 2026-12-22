@@ -135,7 +135,7 @@ def objective(prediction, batch, stats, spec, options):
         weights = valid if batch["measure"][domain] is None else valid * batch["measure"][domain][:, None]
         count = weights.sum(dim=0)
         error = (weights * (y - normalized).square()).sum(dim=0)
-        if domain == "fluid" and parallel.active():
+        if parallel.active() and (domain == "fluid" or domain in batch.get("query_shards", {})):
             counts_and_errors = parallel.sum_replicated(torch.stack((count.to(error.dtype), error)))
             count, error = counts_and_errors
         active = count > 0
@@ -146,8 +146,13 @@ def objective(prediction, batch, stats, spec, options):
         fluid_temperature = parallel.take_fluid(
             unscale(prediction, stats, "fluid")[:, 4:5], f, batch.get("fluid_shard")
         )[:, 0]
-        difference = (fluid_temperature -
-                      unscale(prediction, stats, "thermal")[t, 0]) / spec["temperature_scale"]
+        thermal = unscale(prediction, stats, "thermal")
+        if "thermal" in batch.get("query_shards", {}):
+            total, selection = batch["query_shards"]["thermal"]
+            thermal = parallel.take_fluid(thermal, t, selection)
+        else:
+            thermal = thermal[t]
+        difference = (fluid_temperature - thermal[:, 0]) / spec["temperature_scale"]
         area = batch["area"]
         discrepancy = difference.square()
         losses.append(options["interface_temperature"] * (
