@@ -105,3 +105,11 @@ fields.csv 的 sample_original 来自原采样预测，native_on_sample 为全�
 执行 `bash scripts/submit_isla400.sh runs/benchmark_ori/standard_01`。八组各独占两节点 16 卡，默认最多八组并发，训练作业时限默认两小时。可用 MP_ISLA400_PARALLEL 和 MP_ISLA400_TIME 调整。沿用 Standard 切分，从 seed 42 初始化，各训练 400 轮、2000 次更新。关闭性能实验的分段同步计时。验证监督损失选出最佳检查点，保留 25、100、200、400 轮权重和续训权重。各组完成后由 CPU 作业汇总原采样网格结果。在同一个结果目录续训时，将提交脚本打印的目录作为第二个参数，先确认上一批作业已经退出。
 
 ISLA400 的 CPU 汇总成功后会在运行目录旁生成同名 .tar.gz。归档包含 Markdown、CSV、图和八组 history.json、summary.json。日志会打印 Return archive 路径。
+
+### 流体共有场容量对照
+
+在集群运行 `bash scripts/submit_mean_field.sh runs/benchmark_ori/standard_01`。
+GPU 作业独占一个八卡节点，六组各用一张卡并发。CPU 作业预处理并在训练完成后自动打包。
+目标是 case001–005 在相同原生节点 ID 上的逐点均值。沿用 case001 的 Standard 流体节点、边界面和固定条件向量，另均匀抽取 32768 个未用于本实验优化的节点。六组使用相同监督场、训练集归一化、损失和 400 次 AdamW 更新。单步使用整张训练均值场。
+
+GA、IA 是各骨干的两层基础宽度。GB、IB 将宽度加倍。GC、IC 改为四层并按可训练参数量匹配 B。ISLA 使用 θ=1 的缓存树。Geo 额外节点评分复用上下文节点产生的每层切片，不将额外节点放入切片聚合。评估最后一次更新后的权重。每组报告 context 和 heldout 逐场误差、训练曲线、参数量和耗时。回传作业打印的 Return archive 路径。归档排除训练数据和权重。

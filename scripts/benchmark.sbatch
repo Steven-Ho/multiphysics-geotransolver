@@ -62,6 +62,24 @@ case "$1" in
     srun --nodes="$SLURM_JOB_NUM_NODES" --ntasks="$SLURM_JOB_NUM_NODES" --ntasks-per-node=1 --kill-on-bad-exit=1 \
       "$python_bin" -m mpgeo.benchmark "$@" --defer-report
     ;;
+  mean-field)
+    shift
+    pids=()
+    for model in GA GB GC IA IB IC; do
+      srun --exact --exclusive --nodes=1 --ntasks=1 --cpus-per-task=4 --gres=gpu:1 \
+        "$python_bin" -m mpgeo.benchmark.mean_field train "$@" --model "$model" \
+        > "${2}/${model}.log" 2>&1 &
+      pids+=("$!")
+    done
+    status=0
+    for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+    exit "$status"
+    ;;
+  mean-field-prepare|mean-field-report)
+    phase=${1#mean-field-}
+    shift
+    exec "$python_bin" -m mpgeo.benchmark.mean_field "$phase" "$@" --raw "$data_root"
+    ;;
   native)
     shift
     if [[ "$SLURM_JOB_NUM_NODES" != 1 ]]; then exit 2; fi
