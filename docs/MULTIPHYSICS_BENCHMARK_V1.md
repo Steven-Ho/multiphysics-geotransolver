@@ -103,3 +103,5 @@ fields.csv 的 sample_original 来自原采样预测，native_on_sample 为全�
 ### ISLA400 正式对照
 
 执行 `bash scripts/submit_isla400.sh runs/benchmark_ori/standard_01`。八组各独占两节点 16 卡，默认最多八组并发，训练作业时限默认两小时。可用 MP_ISLA400_PARALLEL 和 MP_ISLA400_TIME 调整。沿用 Standard 切分，从 seed 42 初始化，各训练 400 轮、2000 次更新。关闭性能实验的分段同步计时。验证监督损失选出最佳检查点，保留 25、100、200、400 轮权重和续训权重。各组完成后由 CPU 作业汇总原采样网格结果。在同一个结果目录续训时，将提交脚本打印的目录作为第二个参数，先确认上一批作业已经退出。
+
+ISLA400 的 CPU 汇总成功后会在运行目录旁生成同名 .tar.gz。归档包含 Markdown、CSV、图和八组 history.json、summary.json。日志会打印 Return archive 路径。

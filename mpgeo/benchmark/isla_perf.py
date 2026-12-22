@@ -1,6 +1,7 @@
 """Five-epoch performance measurements for the eight cached-tree ISLA variants."""
 import argparse
 import json
+import tarfile
 from pathlib import Path
 
 import torch
@@ -34,6 +35,20 @@ def report(output, root):
     table(output / "performance.csv", rows)
 
 
+def package_report(output):
+    """Keep the transfer archive small and preserve per-model paths."""
+    archive = output.with_suffix(output.suffix + ".tar.gz")
+    temporary = archive.with_suffix(".tmp")
+    files = [output / "REPORT.md", *sorted(output.glob("*.csv")), *sorted(output.glob("*.png"))]
+    files.extend(output / name / filename for name in NAMES
+                 for filename in ("history.json", "summary.json"))
+    with tarfile.open(temporary, "w:gz") as bundle:
+        for path in files:
+            bundle.add(path, arcname=path.relative_to(output.parent), recursive=False)
+    temporary.replace(archive)
+    print(f"Return archive: {archive}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("root", type=Path)
@@ -47,6 +62,7 @@ def main():
             from .report import report as field_report
 
             field_report(args.root, args.output.resolve(), NAMES)
+            package_report(args.output.resolve())
         else:
             report(args.output, args.root)
         return
