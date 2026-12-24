@@ -1,4 +1,4 @@
-"""Full portable GeoTransolver Base on the native structural mean field."""
+"""Full portable GeoTransolver Base on a native ORI mean field."""
 import argparse
 import importlib
 import json
@@ -16,17 +16,31 @@ from .. import parallel
 from ..__main__ import write_json
 from ..legacy_geo import LegacyGeoDomain
 from .g0_full_probe import local_data
+from .native import scores
 
 
 @torch.no_grad()
-def assess(model, x, probe, stats):
+def assess(model, x, probe, stats, physics="structural"):
     estimate = model(x)
     prediction = estimate * x.new_tensor(stats["std"]) + x.new_tensor(stats["mean"])
-    truth = np.load(probe / "structural-mean.npy", mmap_mode="r")
+    truth = np.load(probe / f"{physics}-mean.npy", mmap_mode="r")
     pred = parallel.gather_fluid(prediction, len(truth))
     if not parallel.primary():
         return None
     pred = pred.cpu().numpy()
+    if physics == "fluid":
+        return {row["field"]: {key: row[key] for key in ("nodes", "mae", "rmse", "relative_l2")}
+                for row in scores("GeoTransolver Base", "ORI_mean", "full", truth, pred)}
+    if physics == "thermal":
+        valid = np.isfinite(truth[:, 0])
+        t, p = truth[valid, 0].astype(float), pred[valid, 0].astype(float)
+        if not len(t) or not np.isfinite(p).all():
+            raise ValueError("Invalid thermal score inputs")
+        error = p - t
+        norm = np.linalg.norm(t)
+        return {"Temperature": dict(nodes=len(t), mae=abs(error).mean(),
+                                    rmse=np.sqrt(np.mean(error**2)),
+                                    relative_l2=np.linalg.norm(error)/norm if norm else None)}
     xyz = np.load(probe / "structural-xyz.npy", mmap_mode="r")
     fields = {}
     for i, name in enumerate(("S_eqv", "EPEL_eqv")):
@@ -49,10 +63,11 @@ def assess(model, x, probe, stats):
     return fields
 
 
-def run(root, probe, output, source, device, steps, training=False):
+def run(root, probe, output, source, device, steps, training=False, physics="structural"):
     os.environ.setdefault("TURBINE_GEO_CACHE_DIR", str((output / "neighbors").resolve()))
-    condition, batches, _ = local_data(root, probe, device, ("structural",))
-    x, _, target, keep, count = batches["structural"]
+    condition, batches, prepared = local_data(root, probe, device, (physics,))
+    x, _, target, keep, count = batches[physics]
+    count_nodes = prepared["counts"][physics]["nodes"]
     torch.manual_seed(42)
     model = LegacyGeoDomain(x.shape[1], target.shape[1], root=source, global_dim=len(condition),
                             width=128, heads=8, slices=64, depth=4).to(device)
@@ -62,7 +77,7 @@ def run(root, probe, output, source, device, steps, training=False):
         domain = importlib.import_module("geotransolver2.domain_parallel").Domain(parallel.size())
         domain.attach(model)
         spec = json.loads((root / "manifest.json").read_text())["config"]["schema"]
-        xyz = torch.as_tensor(np.load(probe / "structural-xyz.npy"), device=device, dtype=torch.float32)
+        xyz = torch.as_tensor(np.load(probe / f"{physics}-xyz.npy"), device=device, dtype=torch.float32)
         domain.full_xyz = (xyz - x.new_tensor(spec["origin"])) / spec["length_scale"]
         torch.testing.assert_close(domain.select(domain.full_xyz), x[:, :3])
     optimizer = torch.optim.AdamW(model.parameters(), lr=.001, weight_decay=.0001)
@@ -73,11 +88,11 @@ def run(root, probe, output, source, device, steps, training=False):
     warmup = 100
     path = output / "last.pt"
     if training:
-        stats = json.loads((root / "manifest.json").read_text())["stats"]["structural"]
+        stats = json.loads((root / "manifest.json").read_text())["stats"][physics]
         if path.exists():
             saved = torch.load(path, map_location=device, weights_only=True)
-            if saved["ranks"] != parallel.size() or saved["horizon"] != horizon:
-                raise ValueError("Resume requires the same rank count and schedule")
+            if saved["ranks"] != parallel.size() or saved["horizon"] != horizon or saved.get("physics", "structural") != physics:
+                raise ValueError("Resume requires the same domain, rank count and schedule")
             model.load_state_dict(saved["model"])
             optimizer.load_state_dict(saved["optimizer"])
             rows, metrics, start_step = saved["rows"], saved["metrics"], saved["step"]
@@ -117,10 +132,14 @@ def run(root, probe, output, source, device, steps, training=False):
             milestone = done in (100, 400, 1000, 2000, 4000, 6000) or done == steps
             if milestone:
                 model.eval()
-                fields = assess(model, x, probe, stats)
+                fields = assess(model, x, probe, stats, physics)
                 model.train()
                 if parallel.primary():
-                    metrics[str(done)] = fields
+                    metrics[str(done)] = {
+                        field: {key: value.item() if isinstance(value, np.generic) else value
+                                for key, value in values.items()}
+                        for field, values in fields.items()
+                    }
             if parallel.primary():
                 if done == 1 or done % 25 == 0 or milestone:
                     print(rows[-1], flush=True)
@@ -128,12 +147,12 @@ def run(root, probe, output, source, device, steps, training=False):
                     temporary = output / "last.tmp"
                     if milestone:
                         torch.save(model.state_dict(), output / f"step-{done}.pt")
-                    torch.save(dict(step=done, ranks=parallel.size(), horizon=horizon,
+                    torch.save(dict(step=done, ranks=parallel.size(), horizon=horizon, physics=physics,
                                     model=model.state_dict(), optimizer=optimizer.state_dict(),
                                     rows=rows, metrics=metrics), temporary)
                     temporary.replace(path)
                     write_json(output / "training.json", dict(
-                        model="GeoTransolver Base", ranks=parallel.size(),
+                        model="GeoTransolver Base", physics=physics, ranks=parallel.size(),
                         parameters=sum(p.numel() for p in model.parameters()),
                         schedule_steps=horizon, warmup_steps=warmup, updates=done,
                         steps=rows, metrics=metrics))
@@ -142,8 +161,7 @@ def run(root, probe, output, source, device, steps, training=False):
             print(rows[-1], flush=True)
             steady = median(row["seconds"] for row in rows[2:]) if len(rows)>2 else None
             write_json(output / "probe.json", dict(
-                ranks=parallel.size(), nodes=int(json.loads((probe/"prepared.json").read_text())
-                                                ["counts"]["structural"]["nodes"]),
+                physics=physics, ranks=parallel.size(), nodes=int(count_nodes),
                 parameters=sum(p.numel() for p in model.parameters()), steps=rows,
                 steady_seconds=steady, estimated_4000_gpu_hours=(
                     steady*4000*parallel.size()/3600 if steady is not None else None)))
@@ -156,13 +174,14 @@ def main():
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--steps", type=int, default=7)
     parser.add_argument("--train", action="store_true")
+    parser.add_argument("--physics", choices=("fluid", "thermal", "structural"), default="structural")
     args = parser.parse_args()
     if args.steps < 1 or (args.train and args.steps > 6000):
         parser.error("Invalid number of updates")
     with parallel.runtime(args.device) as device:
         if torch.device(device).type == "cuda" and parallel.size() != 8:
             raise ValueError("Expected eight GPU ranks")
-        run(args.root, args.probe, args.output, args.source, torch.device(device), args.steps, args.train)
+        run(args.root, args.probe, args.output, args.source, torch.device(device), args.steps, args.train, args.physics)
 
 
 if __name__ == "__main__":

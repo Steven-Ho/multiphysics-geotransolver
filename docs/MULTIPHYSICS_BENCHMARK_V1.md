@@ -139,3 +139,9 @@ GPU 作业独占一个八卡节点，三域均分片，使用 G0 的 Standard �
 ### B 完整 GeoTransolver 结构单域探针
 
 提交 `bash scripts/submit_geo_structural_probe.sh "$root" "$probe" ../turbine-surrogate`。复用已准备的结构网格和均值标签。使用完整 Portable Base（宽 128、四层、八头、64 slices），按坐标半径 0.05 和 0.25 搜索至多 8 和 32 个邻居。独占单节点八卡，沿用原版域并行的全网格坐标参考和局部节点分片。首次前向建立空间邻域索引，之后复用缓存。探针执行两次预热与五次稳态更新并记录峰值显存及按 4000 步外推的 GPU·h。用具备 PyTorch 的 Python 3.10 或以上环境，回传 probe.json。正式训练待容量与吞吐验证。
+
+### 完整 GeoTransolver 流体与传热单域对照
+
+用 `bash scripts/submit_geo_full_domains.sh probe "$root" "$probe" ../turbine-surrogate` 提交两个独立八卡节点探针。复用同一原生三域均值场目录。两个域各做 7 次更新，首两步预热，稳态计时用后五步。CPU 归档作业在两探针成功后打包两个 probe.json。使用与结构 B 一致的 Base 宽 128、四层、八头、64 slices 和两尺度邻域，按域分别建立缓存。
+
+确认容量、吞吐和集群作业时限以后，运行 `MP_GEO_DOMAIN_TIME=HH:MM:SS bash scripts/submit_geo_full_domains.sh train "$root" "$probe" ../turbine-surrogate "$probe_output"`。每域独占八卡，训练 4000 步，复用对应探针的邻域缓存，沿用结构 B 的 100 步预热及 6000 步余弦日程。每 100 步写续训状态，里程碑计算全量均值场逐变量指标。流体另外报告速度向量误差。归档包含两域的 training.json。已有结构 B 保留作为第三个独立分支。耦合对照需要逐工况训练入口。

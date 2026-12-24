@@ -121,6 +121,13 @@ case "$1" in
       "$python_bin" -m torch.distributed.run --standalone --nproc-per-node=8 \
       -m mpgeo.benchmark.g0_full_probe "$phase" "$@"
     ;;
+  geo-domain-report)
+    out=$2
+    name=$3
+    tar -czf "$out.tmp" -C "$out" "fluid/$name" "thermal/$name"
+    mv "$out.tmp" "$out.tar.gz"
+    echo "Return archive: $out.tar.gz"
+    ;;
   geo-structural-probe)
     shift
     export TURBINE_GEO_QUERY_BACKEND=kdtree
