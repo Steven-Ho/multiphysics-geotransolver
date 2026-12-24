@@ -127,7 +127,7 @@ def evaluate(model, condition, batches, stats):
     return fields
 
 
-def run(root, output, device, warmup, steps, train=False):
+def run(root, output, device, warmup, steps, train=False, horizon=6000, run_name="train"):
     condition, batches, prepared = local_data(root, output, device)
     torch.manual_seed(42)
     width, params = match("G0")
@@ -135,8 +135,7 @@ def run(root, output, device, warmup, steps, train=False):
     optimizer = torch.optim.AdamW(model.parameters(), lr=.001, weight_decay=.0001)
     history = []
     start_step = 0
-    run_dir = output / "train" if train else output
-    horizon = 6000
+    run_dir = output / run_name if train else output
     metrics = {}
     if train:
         run_dir.mkdir(exist_ok=True)
@@ -147,6 +146,8 @@ def run(root, output, device, warmup, steps, train=False):
         path = run_dir / "last.pt"
         if path.exists():
             saved = torch.load(path, map_location=device, weights_only=True)
+            if saved.get("schedule_steps", 6000) != horizon:
+                raise ValueError("Checkpoint learning-rate horizon differs from requested schedule")
             model.load_state_dict(saved["model"])
             optimizer.load_state_dict(saved["optimizer"])
             start_step, history, metrics = saved["step"], saved["history"], saved["metrics"]
@@ -193,14 +194,15 @@ def run(root, output, device, warmup, steps, train=False):
         if train:
             done = step + 1
             row["lr"] = lr
-            milestone = done in (400, 1000, 2000, 4000, 6000) or done == steps
+            milestone = done in (400, 1000, 2000, 4000, 6000, 8000, 10000, 12000) or done == steps
             if milestone:
                 metrics[str(done)] = evaluate(model, condition, batches, stats)
             if parallel.primary() and (done == 1 or done % 25 == 0 or milestone):
                 print(row, flush=True)
             if parallel.primary() and (done % 100 == 0 or milestone):
                 temporary = run_dir / "last.tmp"
-                torch.save(dict(step=done, model=model.state_dict(), optimizer=optimizer.state_dict(),
+                torch.save(dict(step=done, schedule_steps=horizon, model=model.state_dict(),
+                                optimizer=optimizer.state_dict(),
                                 history=history, metrics=metrics), temporary)
                 temporary.replace(run_dir / "last.pt")
                 write_json(run_dir / "training.json", dict(
@@ -227,16 +229,22 @@ def main():
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--steps", type=int, default=5)
+    parser.add_argument("--schedule-steps", type=int, default=6000)
+    parser.add_argument("--run-name", default="train")
     args = parser.parse_args()
     if args.phase == "prepare":
         prepare(args.root, args.output, args.raw)
     else:
-        if args.phase == "train" and not 1 <= args.steps <= 6000:
-            parser.error("Training steps must be in the range 1–6000")
+        if args.phase == "train":
+            if not 1 <= args.steps <= args.schedule_steps:
+                parser.error("Training steps must be positive and within the schedule horizon")
+            if Path(args.run_name).name != args.run_name or args.run_name in ("", ".", ".."):
+                parser.error("Run name must be one directory name")
         with parallel.runtime(args.device) as device:
             if torch.device(device).type == "cuda" and parallel.size() != 8:
                 raise ValueError("The GPU probe expects eight ranks")
-            run(args.root, args.output, torch.device(device), args.warmup, args.steps, train=args.phase == "train")
+            run(args.root, args.output, torch.device(device), args.warmup, args.steps, train=args.phase == "train",
+                horizon=args.schedule_steps, run_name=args.run_name)
 
 
 if __name__ == "__main__":

@@ -133,3 +133,5 @@ GPU 作业独占一个八卡节点，三域均分片，使用 G0 的 Standard �
 ### G0 第 4000 步空间诊断
 
 执行 `bash scripts/submit_g0_diagnostics.sh "$root" "$probe"`，其中 probe 为含 prepared.json 和 train/step-4000.pt 的目录。GPU 作业复用三域原生节点分片和全局切片。CPU 作业在全量有限标签上评分，输出按真实应力、应变分位数分组的误差和平方误差占比，以及真实与预测最高 1% 节点重叠率、峰值位置距离及 Pearson 相关系数。图为原生坐标的中心薄层点投影，真值与预测共用色标，速度误差图显示误差向量的模，其他图为带符号误差。查看提交脚本和汇总日志中的 Return archive 路径。归档包含 CSV、JSON 与 PNG，分片预测数组保留在集群目录。
+
+全量 G0 的独立 12000 步实验使用 `bash scripts/submit_g0_full_12000.sh "$root" "$probe"`。每次提交创建新的 train-12000 目录，从 seed 42 初始化，初始学习率 0.001，按 12000 步做余弦衰减。新增 8000、10000 和 12000 步评分。默认时限三小时，可用 MP_G0_TIME 调整。若要恢复中断作业，给原 Slurm 入口传入相同的 --steps 12000 --schedule-steps 12000 --run-name 及原目录名称。
