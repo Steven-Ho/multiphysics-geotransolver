@@ -1,6 +1,7 @@
 """Probe G0 on three sharded native ORI mean fields."""
 import argparse
 import json
+import math
 from pathlib import Path
 from statistics import median
 from time import perf_counter
@@ -97,14 +98,65 @@ def forward(net, x, surface, condition):
     return net.head(h)
 
 
-def run(root, output, device, warmup, steps):
+@torch.no_grad()
+def evaluate(model, condition, batches, stats):
+    fields = {}
+    for domain, (x, surface, target, keep, _) in batches.items():
+        estimate = forward(model.nets[domain], x, surface, condition)
+        scale = x.new_tensor(stats[domain]["std"])
+        mean = x.new_tensor(stats[domain]["mean"])
+        truth = torch.where(keep, target * scale + mean, 0).double()
+        error = torch.where(keep, (estimate - target) * scale, 0).double()
+        counts = keep.sum(0)
+        absolute = error.abs().sum(0)
+        squared = error.square().sum(0)
+        energy = truth.square().sum(0)
+        if domain == "fluid":
+            joint = keep[:, :3].all(1)
+            magnitude = error[joint, :3].norm(dim=1)
+            counts = torch.cat((counts, joint.sum().reshape(1)))
+            absolute = torch.cat((absolute, magnitude.sum().reshape(1)))
+            squared = torch.cat((squared, magnitude.square().sum().reshape(1)))
+            energy = torch.cat((energy, truth[joint, :3].square().sum().reshape(1)))
+        values = parallel.sum_replicated(torch.stack((counts, absolute, squared, energy)))
+        fields[domain] = [
+            dict(nodes=int(n), mae=a/n if n else None, rmse=math.sqrt(b/n) if n else None,
+                 relative_l2=math.sqrt(b/c) if c else None)
+            for n, a, b, c in values.T.tolist()
+        ]
+    return fields
+
+
+def run(root, output, device, warmup, steps, train=False):
     condition, batches, prepared = local_data(root, output, device)
     torch.manual_seed(42)
     width, params = match("G0")
     model = Benchmark("G0", width).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=.001, weight_decay=.0001)
     history = []
-    for step in range(warmup + steps):
+    start_step = 0
+    run_dir = output / "train" if train else output
+    horizon = 6000
+    metrics = {}
+    if train:
+        run_dir.mkdir(exist_ok=True)
+        manifest = json.loads((root / "manifest.json").read_text())
+        stats = manifest["stats"]
+        field_order = manifest["config"]["schema"]["fields"]
+        field_order["fluid"].append("Velocity")
+        path = run_dir / "last.pt"
+        if path.exists():
+            saved = torch.load(path, map_location=device, weights_only=True)
+            model.load_state_dict(saved["model"])
+            optimizer.load_state_dict(saved["optimizer"])
+            start_step, history, metrics = saved["step"], saved["history"], saved["metrics"]
+            del saved
+        if start_step >= steps:
+            return
+    for step in range(start_step, steps if train else warmup + steps):
+        if train:
+            lr = .001 * (1 + math.cos(math.pi * step / horizon)) / 2
+            optimizer.param_groups[0]["lr"] = lr
         if parallel.active():
             dist.barrier()
         if device.type == "cuda":
@@ -138,6 +190,25 @@ def run(root, output, device, warmup, steps):
         row = dict(step=step+1, warmup=step < warmup, seconds=timing.item(), losses=losses,
                    peak_bytes_by_rank=[p.item() for p in peaks])
         history.append(row)
+        if train:
+            done = step + 1
+            row["lr"] = lr
+            milestone = done in (400, 1000, 2000, 4000, 6000) or done == steps
+            if milestone:
+                metrics[str(done)] = evaluate(model, condition, batches, stats)
+            if parallel.primary() and (done == 1 or done % 25 == 0 or milestone):
+                print(row, flush=True)
+            if parallel.primary() and (done % 100 == 0 or milestone):
+                temporary = run_dir / "last.tmp"
+                torch.save(dict(step=done, model=model.state_dict(), optimizer=optimizer.state_dict(),
+                                history=history, metrics=metrics), temporary)
+                temporary.replace(run_dir / "last.pt")
+                write_json(run_dir / "training.json", dict(
+                    **prepared, ranks=parallel.size(), parameters=params, schedule_steps=horizon,
+                    steps=history, field_order=field_order, metrics=metrics))
+                if milestone:
+                    torch.save(model.state_dict(), run_dir / f"step-{done}.pt")
+            continue
         if parallel.primary():
             print(row, flush=True)
             steady = median(r["seconds"] for r in history[warmup:]) if step >= warmup else None
@@ -149,7 +220,7 @@ def run(root, output, device, warmup, steps):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("phase", choices=("prepare", "run"))
+    parser.add_argument("phase", choices=("prepare", "run", "train"))
     parser.add_argument("root", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--raw", type=Path)
@@ -160,10 +231,12 @@ def main():
     if args.phase == "prepare":
         prepare(args.root, args.output, args.raw)
     else:
+        if args.phase == "train" and not 1 <= args.steps <= 6000:
+            parser.error("Training steps must be in the range 1–6000")
         with parallel.runtime(args.device) as device:
             if torch.device(device).type == "cuda" and parallel.size() != 8:
                 raise ValueError("The GPU probe expects eight ranks")
-            run(args.root, args.output, torch.device(device), args.warmup, args.steps)
+            run(args.root, args.output, torch.device(device), args.warmup, args.steps, train=args.phase == "train")
 
 
 if __name__ == "__main__":

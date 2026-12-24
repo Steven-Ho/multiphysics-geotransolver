@@ -113,11 +113,13 @@ case "$1" in
     shift
     exec "$python_bin" -m mpgeo.benchmark.g0_full_probe prepare "$@" --raw "$data_root"
     ;;
-  g0-full-probe)
+  g0-full-probe|g0-full-train)
+    phase=run
+    if [[ "$1" == g0-full-train ]]; then phase=train; fi
     shift
     exec srun --nodes=1 --ntasks=1 --gres=gpu:8 --kill-on-bad-exit=1 \
       "$python_bin" -m torch.distributed.run --standalone --nproc-per-node=8 \
-      -m mpgeo.benchmark.g0_full_probe run "$@"
+      -m mpgeo.benchmark.g0_full_probe "$phase" "$@"
     ;;
   native)
     shift
