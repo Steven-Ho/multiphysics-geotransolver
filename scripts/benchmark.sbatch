@@ -109,6 +109,16 @@ case "$1" in
     shift
     exec "$python_bin" -m mpgeo.benchmark.mean_field "$phase" "$@" --raw "$data_root"
     ;;
+  g0-full-prep)
+    shift
+    exec "$python_bin" -m mpgeo.benchmark.g0_full_probe prepare "$@" --raw "$data_root"
+    ;;
+  g0-full-probe)
+    shift
+    exec srun --nodes=1 --ntasks=1 --gres=gpu:8 --kill-on-bad-exit=1 \
+      "$python_bin" -m torch.distributed.run --standalone --nproc-per-node=8 \
+      -m mpgeo.benchmark.g0_full_probe run "$@"
+    ;;
   native)
     shift
     if [[ "$SLURM_JOB_NUM_NODES" != 1 ]]; then exit 2; fi
