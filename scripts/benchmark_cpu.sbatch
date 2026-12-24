@@ -8,6 +8,6 @@
 #SBATCH --error=logs/mpbench_cpu_%j.err
 set -euo pipefail
 case "$1" in
-  prepare|report|isla-perf-report|mean-field-prepare|mean-field-report|mean-scale-prepare|mean-scale-report|g0-full-prep) exec bash scripts/benchmark.sbatch "$@" ;;
+  prepare|report|isla-perf-report|mean-field-prepare|mean-field-report|mean-scale-prepare|mean-scale-report|g0-full-prep|g0-diagnostics-report) exec bash scripts/benchmark.sbatch "$@" ;;
   *) exit 2 ;;
 esac

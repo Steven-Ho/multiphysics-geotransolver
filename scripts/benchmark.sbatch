@@ -121,6 +121,16 @@ case "$1" in
       "$python_bin" -m torch.distributed.run --standalone --nproc-per-node=8 \
       -m mpgeo.benchmark.g0_full_probe "$phase" "$@"
     ;;
+  g0-diagnostics)
+    shift
+    exec srun --nodes=1 --ntasks=1 --gres=gpu:8 --kill-on-bad-exit=1 \
+      "$python_bin" -m torch.distributed.run --standalone --nproc-per-node=8 \
+      -m mpgeo.benchmark.g0_diagnostics predict "$@"
+    ;;
+  g0-diagnostics-report)
+    shift
+    exec "$python_bin" -m mpgeo.benchmark.g0_diagnostics report "$@"
+    ;;
   native)
     shift
     if [[ "$SLURM_JOB_NUM_NODES" != 1 ]]; then exit 2; fi

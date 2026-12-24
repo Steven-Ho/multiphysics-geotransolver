@@ -129,3 +129,7 @@ GPU 作业独占一个八卡节点，三域均分片，使用 G0 的 Standard �
 默认两次预热、五次计时，报告每步最慢 rank 的耗时、各卡峰值 allocated 显存、每个输出变量的有限标签数和按 2000 步外推的 GPU·h。回传脚本打印的 probe.json，若失败也回传作业日志。
 
 全量 G0 训练可复用探针目录。执行 `sbatch --job-name=g0-full-4000 --time=01:30:00 scripts/benchmark.sbatch g0-full-train "$root" "$probe" --steps 4000`。余弦学习率以 6000 步为周期，从同目录的 train/last.pt 恢复时只增加目标步数。训练每 100 步保存优化状态，在 400、1000、2000、4000 和 6000 步按实际到达的里程碑保存权重及原生网格均值场评分。回传 train/training.json。评估使用全量监督均值场。
+
+### G0 第 4000 步空间诊断
+
+执行 `bash scripts/submit_g0_diagnostics.sh "$root" "$probe"`，其中 probe 为含 prepared.json 和 train/step-4000.pt 的目录。GPU 作业复用三域原生节点分片和全局切片。CPU 作业在全量有限标签上评分，输出按真实应力、应变分位数分组的误差和平方误差占比，以及真实与预测最高 1% 节点重叠率、峰值位置距离及 Pearson 相关系数。图为原生坐标的中心薄层点投影，真值与预测共用色标，速度误差图显示误差向量的模，其他图为带符号误差。查看提交脚本和汇总日志中的 Return archive 路径。归档包含 CSV、JSON 与 PNG，分片预测数组保留在集群目录。
