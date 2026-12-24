@@ -2,6 +2,7 @@
 import argparse
 import importlib
 import json
+import math
 import os
 from pathlib import Path
 from statistics import median
@@ -17,8 +18,39 @@ from ..legacy_geo import LegacyGeoDomain
 from .g0_full_probe import local_data
 
 
-def run(root, probe, output, source, device, steps):
-    os.environ["TURBINE_GEO_CACHE_DIR"] = str((output / "neighbors").resolve())
+@torch.no_grad()
+def assess(model, x, probe, stats):
+    estimate = model(x)
+    prediction = estimate * x.new_tensor(stats["std"]) + x.new_tensor(stats["mean"])
+    truth = np.load(probe / "structural-mean.npy", mmap_mode="r")
+    pred = parallel.gather_fluid(prediction, len(truth))
+    if not parallel.primary():
+        return None
+    pred = pred.cpu().numpy()
+    xyz = np.load(probe / "structural-xyz.npy", mmap_mode="r")
+    fields = {}
+    for i, name in enumerate(("S_eqv", "EPEL_eqv")):
+        valid = np.isfinite(truth[:, i])
+        t, p = truth[valid, i].astype(float), pred[valid, i].astype(float)
+        if not np.isfinite(p).all():
+            raise ValueError(f"Nonfinite {name} prediction")
+        e = p-t
+        k = max(1, round(.01*len(t)))
+        hi_t, hi_p = np.argpartition(t, -k)[-k:], np.argpartition(p, -k)[-k:]
+        ids = np.flatnonzero(valid)
+        fields[name] = dict(nodes=len(t), relative_l2=np.linalg.norm(e)/np.linalg.norm(t),
+                            mae=abs(e).mean(), rmse=np.sqrt(np.mean(e**2)),
+                            top1_bias=e[hi_t].mean(), top1_mae=abs(e[hi_t]).mean(),
+                            top1_overlap=np.intersect1d(hi_t, hi_p).size/k,
+                            reference_p99=np.quantile(t, .99), predicted_p99=np.quantile(p, .99),
+                            reference_peak=t.max(), predicted_peak=p.max(),
+                            peak_distance_mm=1000*np.linalg.norm(
+                                xyz[ids[t.argmax()]]-xyz[ids[p.argmax()]]))
+    return fields
+
+
+def run(root, probe, output, source, device, steps, training=False):
+    os.environ.setdefault("TURBINE_GEO_CACHE_DIR", str((output / "neighbors").resolve()))
     condition, batches, _ = local_data(root, probe, device, ("structural",))
     x, _, target, keep, count = batches["structural"]
     torch.manual_seed(42)
@@ -35,7 +67,26 @@ def run(root, probe, output, source, device, steps):
         torch.testing.assert_close(domain.select(domain.full_xyz), x[:, :3])
     optimizer = torch.optim.AdamW(model.parameters(), lr=.001, weight_decay=.0001)
     rows = []
-    for step in range(steps):
+    metrics = {}
+    start_step = 0
+    horizon = 6000
+    warmup = 100
+    path = output / "last.pt"
+    if training:
+        stats = json.loads((root / "manifest.json").read_text())["stats"]["structural"]
+        if path.exists():
+            saved = torch.load(path, map_location=device, weights_only=True)
+            if saved["ranks"] != parallel.size() or saved["horizon"] != horizon:
+                raise ValueError("Resume requires the same rank count and schedule")
+            model.load_state_dict(saved["model"])
+            optimizer.load_state_dict(saved["optimizer"])
+            rows, metrics, start_step = saved["rows"], saved["metrics"], saved["step"]
+            del saved
+    for step in range(start_step, steps):
+        if training:
+            scale = ((step+1)/warmup if step < warmup else
+                     (1+math.cos(math.pi*(step-warmup)/(horizon-warmup)))/2)
+            optimizer.param_groups[0]["lr"] = .001*scale
         if parallel.active():
             dist.barrier()
         if device.type == "cuda":
@@ -60,6 +111,33 @@ def run(root, probe, output, source, device, steps):
         peak = parallel.max_allocated(device)
         score = parallel.sum_replicated(loss.detach()).item()
         rows.append(dict(step=step+1, seconds=timing.item(), peak_bytes=peak, loss=score))
+        if training:
+            done = step+1
+            rows[-1]["lr"] = optimizer.param_groups[0]["lr"]
+            milestone = done in (100, 400, 1000, 2000, 4000, 6000) or done == steps
+            if milestone:
+                model.eval()
+                fields = assess(model, x, probe, stats)
+                model.train()
+                if parallel.primary():
+                    metrics[str(done)] = fields
+            if parallel.primary():
+                if done == 1 or done % 25 == 0 or milestone:
+                    print(rows[-1], flush=True)
+                if done % 100 == 0 or milestone:
+                    temporary = output / "last.tmp"
+                    if milestone:
+                        torch.save(model.state_dict(), output / f"step-{done}.pt")
+                    torch.save(dict(step=done, ranks=parallel.size(), horizon=horizon,
+                                    model=model.state_dict(), optimizer=optimizer.state_dict(),
+                                    rows=rows, metrics=metrics), temporary)
+                    temporary.replace(path)
+                    write_json(output / "training.json", dict(
+                        model="GeoTransolver Base", ranks=parallel.size(),
+                        parameters=sum(p.numel() for p in model.parameters()),
+                        schedule_steps=horizon, warmup_steps=warmup, updates=done,
+                        steps=rows, metrics=metrics))
+            continue
         if parallel.primary():
             print(rows[-1], flush=True)
             steady = median(row["seconds"] for row in rows[2:]) if len(rows)>2 else None
@@ -77,9 +155,14 @@ def main():
         parser.add_argument(name, type=Path)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--steps", type=int, default=7)
+    parser.add_argument("--train", action="store_true")
     args = parser.parse_args()
+    if args.steps < 1 or (args.train and args.steps > 6000):
+        parser.error("Invalid number of updates")
     with parallel.runtime(args.device) as device:
-        run(args.root, args.probe, args.output, args.source, torch.device(device), args.steps)
+        if torch.device(device).type == "cuda" and parallel.size() != 8:
+            raise ValueError("Expected eight GPU ranks")
+        run(args.root, args.probe, args.output, args.source, torch.device(device), args.steps, args.train)
 
 
 if __name__ == "__main__":
