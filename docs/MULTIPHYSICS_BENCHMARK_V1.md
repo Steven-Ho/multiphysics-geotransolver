@@ -135,3 +135,7 @@ GPU 作业独占一个八卡节点，三域均分片，使用 G0 的 Standard �
 执行 `bash scripts/submit_g0_diagnostics.sh "$root" "$probe"`，其中 probe 为含 prepared.json 和 train/step-4000.pt 的目录。GPU 作业复用三域原生节点分片和全局切片。CPU 作业在全量有限标签上评分，输出按真实应力、应变分位数分组的误差和平方误差占比，以及真实与预测最高 1% 节点重叠率、峰值位置距离及 Pearson 相关系数。图为原生坐标的中心薄层点投影，真值与预测共用色标，速度误差图显示误差向量的模，其他图为带符号误差。查看提交脚本和汇总日志中的 Return archive 路径。归档包含 CSV、JSON 与 PNG，分片预测数组保留在集群目录。
 
 全量 G0 的独立 12000 步实验使用 `bash scripts/submit_g0_full_12000.sh "$root" "$probe"`。每次提交创建新的 train-12000 目录，从 seed 42 初始化，初始学习率 0.001，按 12000 步做余弦衰减。新增 8000、10000 和 12000 步评分。默认时限三小时，可用 MP_G0_TIME 调整。若要恢复中断作业，给原 Slurm 入口传入相同的 --steps 12000 --schedule-steps 12000 --run-name 及原目录名称。
+
+### B 完整 GeoTransolver 结构单域探针
+
+提交 `bash scripts/submit_geo_structural_probe.sh "$root" "$probe" ../turbine-surrogate`。复用已准备的结构网格和均值标签。使用完整 Portable Base（宽 128、四层、八头、64 slices），按坐标半径 0.05 和 0.25 搜索至多 8 和 32 个邻居。独占单节点八卡，沿用原版域并行的全网格坐标参考和局部节点分片。首次前向建立空间邻域索引，之后复用缓存。探针执行两次预热与五次稳态更新并记录峰值显存及按 4000 步外推的 GPU·h。用具备 PyTorch 的 Python 3.10 或以上环境，回传 probe.json。正式训练待容量与吞吐验证。

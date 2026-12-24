@@ -62,14 +62,15 @@ def prepare(root, output, raw):
     print(counts, flush=True)
 
 
-def local_data(root, output, device):
+def local_data(root, output, device, domains=DOMAINS):
     manifest = json.loads((root / "manifest.json").read_text())
     prepared = json.loads((output / "prepared.json").read_text())
     spec, stats = manifest["config"]["schema"], manifest["stats"]
     case = load(root / "prepared" / prepared["cases"][0], spec, stats, "cpu")
     condition = case["conditions"].to(device)
     batches = {}
-    for domain, info in prepared["counts"].items():
+    for domain in domains:
+        info = prepared["counts"][domain]
         selection = parallel.shard(info["nodes"])
 
         def tensor(key):

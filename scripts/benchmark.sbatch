@@ -121,6 +121,13 @@ case "$1" in
       "$python_bin" -m torch.distributed.run --standalone --nproc-per-node=8 \
       -m mpgeo.benchmark.g0_full_probe "$phase" "$@"
     ;;
+  geo-structural-probe)
+    shift
+    export TURBINE_GEO_QUERY_BACKEND=kdtree
+    exec srun --nodes=1 --ntasks=1 --gres=gpu:8 --kill-on-bad-exit=1 \
+      "$python_bin" -m torch.distributed.run --standalone --nproc-per-node=8 \
+      -m mpgeo.benchmark.geo_structural_probe "$@"
+    ;;
   g0-diagnostics)
     shift
     exec srun --nodes=1 --ntasks=1 --gres=gpu:8 --kill-on-bad-exit=1 \
