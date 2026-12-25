@@ -1,10 +1,12 @@
 """Train full GeoTransolver on ORI cases with a sharded native domain."""
 import argparse
+from functools import wraps
 import importlib
 import json
 import math
 import os
 from pathlib import Path
+import socket
 from time import perf_counter
 
 import h5py
@@ -119,6 +121,26 @@ def temperature_export_complete(path, nodes):
         return False
 
 
+def trace_export_neighbors(model, log):
+    """Trace the vendored disk lookup and writes for this export process."""
+    def instrument(method, action):
+        @wraps(method)
+        def traced(key, *args, **kwargs):
+            start = perf_counter()
+            log(f"neighbor cache {action} start key={key}")
+            result = method(key, *args, **kwargs)
+            status = (result[1] or "miss") if action == "lookup" else "saved"
+            log(f"neighbor cache {action} {status} key={key} seconds={perf_counter()-start:.2f}")
+            return result
+        return traced
+
+    for module in model.modules():
+        cache = getattr(module, "index_cache", None)
+        if cache is not None:
+            cache.get = instrument(cache.get, "lookup")
+            cache.put = instrument(cache.put, "write")
+
+
 def train(mean, out, source, physics, device, epochs, mode="direct", data=None, *, diagnostic=None, fit_pair=None, output_pressure=False, export_temperature=None):
     if export_temperature is not None and (mode != "direct" or physics not in ("fluid", "thermal")):
         raise ValueError("Temperature export expects a direct fluid or thermal checkpoint")
@@ -177,6 +199,17 @@ def train(mean, out, source, physics, device, epochs, mode="direct", data=None, 
         model.load_state_dict(state["model"])
         model.eval()
         column = fields.index("Temperature")
+        trace = os.environ.get("MP_FLOW_HEAT_TRACE") == "1"
+        rank = dist.get_rank() if parallel.active() else 0
+        host = socket.gethostname()
+
+        def log(message):
+            if trace:
+                print(f"[{physics} rank={rank} host={host}] {message}", flush=True)
+
+        if trace:
+            log(f"cache_dir={os.environ['TURBINE_GEO_CACHE_DIR']}")
+            trace_export_neighbors(model, log)
         if parallel.primary():
             print(f"Exporting {physics} temperatures using {parallel.size()} ranks", flush=True)
         with torch.no_grad():
@@ -196,8 +229,15 @@ def train(mean, out, source, physics, device, epochs, mode="direct", data=None, 
                 if parallel.primary():
                     print(f"{physics} {case}: inference started", flush=True)
                 features = torch.cat((base, conditions[case].expand(len(base), -1)), dim=1)
+                log(f"{case}: forward start")
                 local = model(features)[:, column:column+1]*sigma[column]+mu[column]
+                if trace and xyz.is_cuda:
+                    torch.cuda.synchronize(xyz.device)
+                log(f"{case}: forward done; gather start")
                 full = parallel.gather_fluid(local, len(xyz))
+                if trace and xyz.is_cuda:
+                    torch.cuda.synchronize(xyz.device)
+                log(f"{case}: gather done")
                 if parallel.primary():
                     values = full.cpu().numpy()
                     if not np.isfinite(values).all():
