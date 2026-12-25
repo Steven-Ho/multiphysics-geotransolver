@@ -121,6 +121,30 @@ case "$1" in
       "$python_bin" -m torch.distributed.run --standalone --nproc-per-node=8 \
       -m mpgeo.benchmark.g0_full_probe "$phase" "$@"
     ;;
+  geo-cases-prepare)
+    shift
+    exec "$python_bin" -m mpgeo.benchmark.geo_cases prepare "$@" --raw "$data_root"
+    ;;
+  geo-cases)
+    shift
+    export TURBINE_GEO_QUERY_BACKEND=kdtree
+    export MASTER_ADDR
+    MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | sed -n '1p')
+    export MASTER_PORT=$((20000 + SLURM_JOB_ID % 20000))
+    count="$SLURM_JOB_NUM_NODES"
+    exec srun --nodes="$count" --ntasks="$count" --ntasks-per-node=1 --kill-on-bad-exit=1 \
+      bash -c 'exec "$1" -m torch.distributed.run --nnodes="$SLURM_JOB_NUM_NODES" \
+        --nproc-per-node=8 --node-rank="$SLURM_NODEID" --master-addr="$MASTER_ADDR" \
+        --master-port="$MASTER_PORT" -m mpgeo.benchmark.geo_cases train "${@:2}"' \
+      launcher "$python_bin" "$@"
+    ;;
+  geo-cases-report)
+    out=$2
+    tar -czf "$out.tmp" -C "$out" cases.json \
+      fluid/training.json thermal/training.json structural/training.json
+    mv "$out.tmp" "$out.tar.gz"
+    echo "Return archive: $out.tar.gz"
+    ;;
   geo-domain-report)
     out=$2
     name=$3

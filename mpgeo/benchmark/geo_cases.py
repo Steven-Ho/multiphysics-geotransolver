@@ -1,0 +1,255 @@
+"""Train full GeoTransolver on ORI cases with a sharded native domain."""
+import argparse
+import importlib
+import json
+import math
+import os
+from pathlib import Path
+from time import perf_counter
+
+import h5py
+import numpy as np
+import torch
+import torch.distributed as dist
+
+from .. import parallel
+from ..__main__ import write_json
+from ..data_th import DOMAINS, FLUID, discover, positions, sampled_domain, structure
+from ..legacy_geo import LegacyGeoDomain
+
+
+def prepare(root, mean, out, raw):
+    manifest = json.loads((root / "manifest.json").read_text())
+    expected = {f"case{i:03d}" for i in range(1, 8)}
+    conditions, counts = {}, {}
+    reference_ids = None
+    for geo, case, cgns, dpf, condition in discover(raw):
+        if geo != "ORI" or case not in expected:
+            continue
+        conditions[case] = np.asarray(condition).tolist()
+        counts[case] = {}
+        for domain in DOMAINS:
+            reference = np.load(mean / f"{domain}-xyz.npy", mmap_mode="r")
+            if domain == "structural":
+                xyz, ids, y = structure(dpf, np.random.default_rng(42), None)
+                order = np.argsort(ids)
+                xyz, ids, y = xyz[order], ids[order], y[order]
+                if reference_ids is None:
+                    reference_ids = ids
+                np.testing.assert_array_equal(ids, reference_ids)
+            else:
+                zone_name = "HPT_S1" if domain == "fluid" else "HPT_S1_Solid"
+                with h5py.File(cgns) as f:
+                    zone = f[f"Base/{zone_name}"]
+                    xyz = positions(zone)
+                    xyz, roles, y = sampled_domain(zone, xyz, np.arange(len(xyz)),
+                                                    FLUID if domain == "fluid" else ("Temperature",),
+                                                    use_faces=True)
+                np.testing.assert_array_equal(roles, np.load(mean / f"{domain}-features.npy", mmap_mode="r"))
+            np.testing.assert_array_equal(xyz, reference)
+            counts[case][domain] = np.isfinite(y).sum(0).tolist()
+            np.save(out / f"{case}-{domain}.npy", y.astype(np.float32))
+        print(case, counts[case], flush=True)
+    if set(conditions) != expected:
+        raise ValueError(f"Missing ORI cases: {sorted(expected-set(conditions))}")
+    write_json(out / "cases.json", dict(conditions=conditions, counts=counts,
+                                       schema=manifest["config"]["schema"],
+                                       stats=manifest["stats"]))
+
+
+def field_metrics(truth, pred, fields, response=False):
+    rows = {}
+    columns = list(enumerate(fields))
+    if fields == list(FLUID):
+        columns.append((slice(3), "Velocity"))
+    for key, name in columns:
+        t, p = truth[:, key], pred[:, key]
+        valid = np.isfinite(t) & np.isfinite(p)
+        if t.ndim == 2:
+            valid = valid.all(1)
+        if not valid.any():
+            continue
+        t, p = t[valid].astype(float), p[valid].astype(float)
+        error = p-t
+        error = np.linalg.norm(error, axis=1) if t.ndim == 2 else abs(error)
+        tnorm, pnorm = np.linalg.norm(t), np.linalg.norm(p)
+        row = dict(nodes=len(t), relative_l2=float(np.linalg.norm(error)/tnorm) if tnorm else None,
+                   mae=float(error.mean()), rmse=float(np.sqrt(np.mean(error**2))))
+        if response:
+            row.update(amplitude_ratio=float(pnorm/tnorm) if tnorm else None,
+                       cosine=float(np.sum(t*p)/(tnorm*pnorm)) if tnorm and pnorm else None)
+        rows[name] = row
+    return rows
+
+
+def train(mean, out, source, physics, device, epochs):
+    cache = out / physics
+    cache.mkdir(exist_ok=True)
+    os.environ.setdefault("TURBINE_GEO_CACHE_DIR", str((cache / "neighbors").resolve()))
+    meta = json.loads((out / "cases.json").read_text())
+    spec, stats = meta["schema"], meta["stats"][physics]
+
+    def tensor(a):
+        return torch.as_tensor(np.array(a, dtype=np.float32, copy=True), device=device)
+
+    xyz = tensor(np.load(mean / f"{physics}-xyz.npy", mmap_mode="r"))
+    xyz = (xyz - xyz.new_tensor(spec["origin"])) / spec["length_scale"]
+    shard = parallel.shard(len(xyz))
+    roles = tensor(np.load(mean / f"{physics}-features.npy", mmap_mode="r")[shard])
+    base = torch.cat((xyz[shard], roles), dim=1)
+    conditions = {name: tensor(c)/xyz.new_tensor(spec["condition_scales"])
+                  for name, c in meta["conditions"].items()}
+    fields = spec["fields"][physics]
+    torch.manual_seed(42)
+    model = LegacyGeoDomain(base.shape[1]+len(next(iter(conditions.values()))), len(fields),
+                            root=source, global_dim=len(next(iter(conditions.values()))),
+                            width=128, heads=8, slices=64, depth=4).to(device)
+    for module in model.modules():
+        module.node_chunk_size = 32768
+    if parallel.active():
+        domain = importlib.import_module("geotransolver2.domain_parallel").Domain(parallel.size())
+        domain.attach(model)
+        domain.full_xyz = xyz
+        torch.testing.assert_close(domain.select(xyz), base[:, :3])
+    mu, sigma = tensor(stats["mean"]), tensor(stats["std"])
+    label_paths = {case: out / f"{case}-{physics}.npy" for case in conditions}
+    labels = {}
+    for case, path in label_paths.items():
+        y = tensor(np.load(path, mmap_mode="r")[shard])
+        valid = torch.isfinite(y)
+        labels[case] = (torch.where(valid, (y-mu)/sigma, 0), valid,
+                        tensor(meta["counts"][case][physics]))
+    optimizer = torch.optim.AdamW(model.parameters(), lr=.001, weight_decay=.0001)
+    cases = [f"case{i:03d}" for i in range(1, 6)]
+    total_steps = epochs * len(cases)
+    warmup = min(100, max(1, total_steps//20))
+
+    def predict(case):
+        return model(torch.cat((base, conditions[case].expand(len(base), -1)), dim=1))
+
+    def loss_for(case, pred):
+        target, valid, count = labels[case]
+        normal = count > 0
+        return (torch.where(valid, pred-target, 0).square().sum(0)[normal]/count[normal]).mean()
+
+    def save(name, value):
+        p = cache / name
+        tmp = p.with_suffix(".tmp")
+        torch.save(value, tmp)
+        tmp.replace(p)
+
+    best = float("inf")
+    history = []
+    start_epoch = 0
+    settings = dict(physics=physics, ranks=parallel.size(), epochs=epochs)
+    prepared_checkpoint = cache / "last.pt"
+    if prepared_checkpoint.exists():
+        state = torch.load(prepared_checkpoint, map_location=device, weights_only=True)
+        if state["settings"] != settings:
+            raise ValueError("Resume requires the same domain, ranks and epoch budget")
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        history, best, start_epoch = state["history"], state["best"], state["epoch"]
+        del state
+    for epoch in range(start_epoch, epochs):
+        begin = perf_counter()
+        model.train()
+        costs = []
+        for index, case_idx in enumerate(np.random.default_rng(42+epoch).permutation(len(cases))):
+            case = cases[case_idx]
+            step = epoch*len(cases)+index
+            factor = ((step+1)/warmup if step < warmup else
+                      (1+math.cos(math.pi*(step-warmup)/max(1,total_steps-warmup)))/2)
+            optimizer.param_groups[0]["lr"] = .001*factor
+            optimizer.zero_grad(set_to_none=True)
+            loss = loss_for(case, predict(case))
+            loss.backward()
+            parallel.synchronize_gradients(model)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+            optimizer.step()
+            costs.append(parallel.sum_replicated(loss.detach()).item())
+        model.eval()
+        with torch.no_grad():
+            val = parallel.sum_replicated(loss_for("case006", predict("case006"))).item()
+        if not math.isfinite(val):
+            raise ValueError("Nonfinite validation score")
+        timing = xyz.new_tensor(perf_counter()-begin)
+        if parallel.active():
+            dist.all_reduce(timing, op=dist.ReduceOp.MAX)
+        elapsed = timing.item()
+        history.append(dict(epoch=epoch+1, updates=(epoch+1)*len(cases), train=float(np.mean(costs)),
+                            validation=val, seconds=elapsed))
+        if parallel.primary():
+            print(history[-1], flush=True)
+            if val < best:
+                best = val
+                save("best.pt", dict(model=model.state_dict(), epoch=epoch+1, validation=val))
+            save("last.pt", dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
+                                 settings=settings, epoch=epoch+1, history=history, best=best))
+            write_json(cache / "history.json", history)
+    if parallel.active():
+        dist.barrier()
+    best_state = torch.load(cache / "best.pt", map_location=device, weights_only=True)
+    model.load_state_dict(best_state["model"])
+    model.eval()
+
+    predictions = {}
+    with torch.no_grad():
+        for case in ("case002", "case006", "case007"):
+            local = predict(case)*sigma+mu
+            if not torch.isfinite(local).all():
+                raise ValueError(f"Nonfinite {case} prediction")
+            full = parallel.gather_fluid(local, len(xyz))
+            if parallel.primary():
+                predictions[case] = full.cpu().numpy()
+    peak = parallel.max_allocated(device)
+    if not parallel.primary():
+        return
+    truth = {case: np.load(path, mmap_mode="r") for case, path in label_paths.items()}
+    avg = np.load(mean / f"{physics}-mean.npy", mmap_mode="r")
+    pressures = {case: meta["conditions"][case][2] for case in conditions}
+    sorted_cases = sorted(cases, key=pressures.__getitem__)
+
+    def interpolate(case):
+        pressure = pressures[case]
+        if pressure < pressures[sorted_cases[0]] or pressure > pressures[sorted_cases[-1]]:
+            return None
+        for a, b in zip(sorted_cases, sorted_cases[1:]):
+            if pressures[a] <= pressure <= pressures[b] and pressures[a] < pressures[b]:
+                weight = (pressure-pressures[a])/(pressures[b]-pressures[a])
+                return (1-weight)*truth[a]+weight*truth[b]
+        return None
+
+    scored = {}
+    for case in ("case006", "case007"):
+        methods = dict(model=predictions[case], mean=avg, linear=interpolate(case))
+        anchors = dict(model=predictions["case002"], mean=avg, linear=truth["case002"])
+        scored[case] = {method: dict(field=field_metrics(truth[case], values, fields),
+                                    response_vs_case002=field_metrics(
+                                        truth[case]-truth["case002"], values-anchors[method], fields, True))
+                        for method, values in methods.items() if values is not None}
+    write_json(cache / "training.json", dict(**settings, best_epoch=best_state["epoch"],
+                                            best_validation=best_state["validation"],
+                                            peak_bytes=peak, history=history, scores=scored))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("phase", choices=("prepare", "train"))
+    for name in ("root", "mean", "out"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--raw", type=Path)
+    parser.add_argument("--source", type=Path)
+    parser.add_argument("--physics", choices=DOMAINS)
+    parser.add_argument("--epochs", type=int, default=400)
+    parser.add_argument("--device", default="cuda")
+    args = parser.parse_args()
+    if args.phase == "prepare":
+        prepare(args.root, args.mean, args.out, args.raw)
+    else:
+        with parallel.runtime(args.device) as device:
+            train(args.mean, args.out, args.source, args.physics, torch.device(device), args.epochs)
+
+
+if __name__ == "__main__":
+    main()

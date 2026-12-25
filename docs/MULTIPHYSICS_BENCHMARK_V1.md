@@ -145,3 +145,9 @@ GPU 作业独占一个八卡节点，三域均分片，使用 G0 的 Standard �
 用 `bash scripts/submit_geo_full_domains.sh probe "$root" "$probe" ../turbine-surrogate` 提交两个独立八卡节点探针。复用同一原生三域均值场目录。两个域各做 7 次更新，首两步预热，稳态计时用后五步。CPU 归档作业在两探针成功后打包两个 probe.json。使用与结构 B 一致的 Base 宽 128、四层、八头、64 slices 和两尺度邻域，按域分别建立缓存。
 
 确认容量、吞吐和集群作业时限以后，运行 `MP_GEO_DOMAIN_TIME=HH:MM:SS bash scripts/submit_geo_full_domains.sh train "$root" "$probe" ../turbine-surrogate "$probe_output"`。每域独占八卡，训练 4000 步，复用对应探针的邻域缓存，沿用结构 B 的 100 步预热及 6000 步余弦日程。每 100 步写续训状态，里程碑计算全量均值场逐变量指标。流体另外报告速度向量误差。归档包含两域的 training.json。已有结构 B 保留作为第三个独立分支。耦合对照需要逐工况训练入口。
+
+### 完整 GeoTransolver 逐工况 ORI 全网格
+
+在集群运行 `bash scripts/submit_geo_cases.sh "$root" "$probe" ../turbine-surrogate`。CPU 作业沿已有三域全网格核验七工况坐标、边界类别及结构节点顺序，再准备原始逐工况标签。每个域从 seed 42 初始化完整 Base。case001–005 每轮各做一次更新，400 轮共 2000 次更新。case006 的归一化监督损失选权重，最终评分同时报告 case006 与 case007 的全场、相对于 case002 的差场，以及训练均值与背压插值。各域独立训练，无场间信息交换。
+
+默认流体和传热各独占 2 节点 16 卡，结构独占 1 节点 8 卡。使用域分片保留每步一个完整工况。可用 MP_GEO_FLUID_NODES、MP_GEO_THERMAL_NODES、MP_GEO_STRUCT_NODES 修改节点数。MP_GEO_CASES_TIME 控制每组 Slurm 时限，默认三小时。设 MP_GEO_FULL_PROBE_DIR 为完整流体及传热探针目录可复用其邻域缓存。作业每轮存档，第四个参数可指定已有运行目录恢复，需保持域、节点数和轮数一致。自动返回包含 cases.json 和三域 training.json 的压缩包。
