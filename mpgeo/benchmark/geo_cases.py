@@ -108,7 +108,13 @@ def residual_std(labels, cases, fallback):
     return torch.where(scale > fallback*1e-7, scale, fallback)
 
 
+SPATIAL_MODES = ("pod-spatial", "linear-spatial")
+
+
 def train(mean, out, source, physics, device, epochs, mode="direct", data=None):
+    spatial = mode in SPATIAL_MODES
+    if spatial and physics != "structural":
+        raise ValueError("Spatial residual modes require the structural domain")
     data = out if data is None else data
     cache = out / physics if mode == "direct" else out / mode / physics
     cache.mkdir(exist_ok=True, parents=True)
@@ -154,18 +160,26 @@ def train(mean, out, source, physics, device, epochs, mode="direct", data=None):
     elif mode == "anchor-residual":
         ref = tensor(np.load(label_paths[anchor], mmap_mode="r")[shard])
         cases.remove(anchor)
+    spatial_refs = {}
+    if spatial:
+        cases = json.loads((out / "spatial.json").read_text())["train_cases"]
+        for name in [*(f"loo-{case}" for case in cases), anchor, "case006", "case007"]:
+            spatial_refs[name] = tensor(np.load(out / mode / f"{name}.npy", mmap_mode="r")[shard])
     labels = {}
     for case, path in label_paths.items():
+        if spatial and case not in cases:
+            continue
+        reference = spatial_refs[f"loo-{case}"] if spatial and case in cases else ref
         y = tensor(np.load(path, mmap_mode="r")[shard])
-        if ref is None:
+        if reference is None:
             valid = torch.isfinite(y)
             labels[case] = (torch.where(valid, (y-mu)/sigma, 0), valid,
                             tensor(meta["counts"][case][physics]))
         else:
-            valid = torch.isfinite(y) & torch.isfinite(ref)
-            labels[case] = (torch.where(valid, y-ref, 0), valid,
+            valid = torch.isfinite(y) & torch.isfinite(reference)
+            labels[case] = (torch.where(valid, y-reference, 0), valid,
                             parallel.sum_replicated(valid.sum(0)).to(xyz))
-    if ref is not None:
+    if ref is not None or spatial:
         sigma = residual_std(labels, cases, sigma)
         labels = {case: (y/sigma, valid, count) for case, (y, valid, count) in labels.items()}
     optimizer = torch.optim.AdamW(model.parameters(), lr=.001, weight_decay=.0001)
@@ -182,6 +196,30 @@ def train(mean, out, source, physics, device, epochs, mode="direct", data=None):
         target, valid, count = labels[case]
         normal = count > 0
         return (torch.where(valid, pred-target, 0).square().sum(0)[normal]/count[normal]).mean()
+
+    if spatial:
+        val_truth = tensor(np.load(label_paths["case006"], mmap_mode="r")[shard])
+        anchor_truth = tensor(np.load(label_paths[anchor], mmap_mode="r")[shard])
+        column = fields.index("S_eqv")
+        target = (val_truth - anchor_truth)[:, column]
+        residual = target - (spatial_refs["case006"] - spatial_refs[anchor])[:, column]
+        valid_response = torch.isfinite(residual)
+        response_energy = parallel.sum_replicated(target[valid_response].double().square().sum())
+        if response_energy <= 0:
+            raise ValueError("Validation stress response has zero energy")
+
+    def validation_score():
+        if not spatial:
+            return parallel.sum_replicated(loss_for("case006", predict("case006"))).item(), 1.
+        correction = ((predict("case006") - predict(anchor))*sigma)[:, column]
+        error = residual[valid_response].double()
+        delta = correction[valid_response].double()
+        weights = (0., .25, .5, 1.)
+        energies = torch.stack([(error - w*delta).square().sum() for w in weights])
+        scores = (parallel.sum_replicated(energies)/response_energy).sqrt().tolist()
+        if not all(map(math.isfinite, scores)):
+            raise ValueError("Nonfinite spatial validation scores")
+        return min(zip(scores, weights))
 
     def save(name, value):
         p = cache / name
@@ -223,7 +261,7 @@ def train(mean, out, source, physics, device, epochs, mode="direct", data=None):
             costs.append(parallel.sum_replicated(loss.detach()).item())
         model.eval()
         with torch.no_grad():
-            val = parallel.sum_replicated(loss_for("case006", predict("case006"))).item()
+            val, strength = validation_score()
         if not math.isfinite(val):
             raise ValueError("Nonfinite validation score")
         timing = xyz.new_tensor(perf_counter()-begin)
@@ -232,11 +270,14 @@ def train(mean, out, source, physics, device, epochs, mode="direct", data=None):
         elapsed = timing.item()
         history.append(dict(epoch=epoch+1, updates=(epoch+1)*len(cases), train=float(np.mean(costs)),
                             validation=val, seconds=elapsed))
+        if spatial:
+            history[-1]["residual_strength"] = strength
         if parallel.primary():
             print(history[-1], flush=True)
             if val < best:
                 best = val
-                save("best.pt", dict(model=model.state_dict(), epoch=epoch+1, validation=val))
+                save("best.pt", dict(model=model.state_dict(), epoch=epoch+1, validation=val,
+                                     residual_strength=strength))
             save("last.pt", dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
                                  settings=settings, epoch=epoch+1, history=history, best=best))
             write_json(cache / "history.json", history)
@@ -249,8 +290,11 @@ def train(mean, out, source, physics, device, epochs, mode="direct", data=None):
     predictions = {}
     with torch.no_grad():
         for case in ("case002", "case006", "case007"):
-            local = predict(case)*sigma+(mu if ref is None else ref)
-            defined = torch.ones_like(local, dtype=torch.bool) if ref is None else torch.isfinite(ref)
+            reference = spatial_refs[case] if spatial else ref
+            strength = best_state.get("residual_strength", 1.)
+            correction = predict(case)*sigma if strength else torch.zeros_like(reference)
+            local = correction*strength+(mu if reference is None else reference)
+            defined = torch.ones_like(local, dtype=torch.bool) if reference is None else torch.isfinite(reference)
             if not torch.isfinite(local[defined]).all():
                 raise ValueError(f"Nonfinite {case} prediction")
             full = parallel.gather_fluid(local, len(xyz))
@@ -278,10 +322,15 @@ def train(mean, out, source, physics, device, epochs, mode="direct", data=None):
     for case in ("case006", "case007"):
         methods = dict(model=predictions[case], mean=avg, linear=interpolate(case))
         anchors = dict(model=predictions["case002"], mean=avg, linear=truth["case002"])
+        if spatial:
+            methods["base"] = np.load(out / mode / f"{case}.npy", mmap_mode="r")
+            anchors["base"] = np.load(out / mode / f"{anchor}.npy", mmap_mode="r")
         scored[case] = {method: dict(field=field_metrics(truth[case], values, fields),
                                     response_vs_case002=field_metrics(
                                         truth[case]-truth["case002"], values-anchors[method], fields, True))
                         for method, values in methods.items() if values is not None}
+    if spatial:
+        settings["residual_strength"] = best_state["residual_strength"]
     write_json(cache / "training.json", dict(**settings, best_epoch=best_state["epoch"],
                                             best_validation=best_state["validation"],
                                             peak_bytes=peak, history=history, scores=scored))
@@ -296,7 +345,7 @@ def main():
     parser.add_argument("--source", type=Path)
     parser.add_argument("--physics", choices=DOMAINS)
     parser.add_argument("--epochs", type=int, default=400)
-    parser.add_argument("--mode", choices=("direct", "mean-residual", "anchor-residual"), default="direct")
+    parser.add_argument("--mode", choices=("direct", "mean-residual", "anchor-residual", *SPATIAL_MODES), default="direct")
     parser.add_argument("--data", type=Path)
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()

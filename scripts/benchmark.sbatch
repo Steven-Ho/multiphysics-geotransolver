@@ -129,6 +129,17 @@ case "$1" in
     shift
     exec "$python_bin" -m mpgeo.benchmark.geo_cases prepare "$@" --raw "$data_root"
     ;;
+  geo-spatial-prep)
+    shift
+    exec "$python_bin" -m mpgeo.benchmark.geo_spatial "$@"
+    ;;
+  geo-spatial-report)
+    out=$2
+    tar -czf "$out.tmp" -C "$out" spatial.json \
+      pod-spatial/structural/training.json linear-spatial/structural/training.json
+    mv "$out.tmp" "$out.tar.gz"
+    echo "Return archive: $out.tar.gz"
+    ;;
   geo-cases)
     shift
     export TURBINE_GEO_QUERY_BACKEND=kdtree
