@@ -129,6 +129,10 @@ case "$1" in
     shift
     exec "$python_bin" -m mpgeo.benchmark.geo_cases prepare "$@" --raw "$data_root"
     ;;
+  flow-heat)
+    shift
+    exec "$python_bin" -m mpgeo.benchmark.flow_heat "$@" --raw "$data_root"
+    ;;
   interface-audit)
     shift
     exec "$python_bin" -m mpgeo.benchmark.interface_audit "$@" --raw "$data_root"

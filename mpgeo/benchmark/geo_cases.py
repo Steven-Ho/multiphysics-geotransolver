@@ -111,7 +111,9 @@ def residual_std(labels, cases, fallback):
 SPATIAL_MODES = ("pod-spatial", "linear-spatial")
 
 
-def train(mean, out, source, physics, device, epochs, mode="direct", data=None, *, diagnostic=None, fit_pair=None, output_pressure=False):
+def train(mean, out, source, physics, device, epochs, mode="direct", data=None, *, diagnostic=None, fit_pair=None, output_pressure=False, export_temperature=None):
+    if export_temperature is not None and (mode != "direct" or physics not in ("fluid", "thermal")):
+        raise ValueError("Temperature export expects a direct fluid or thermal checkpoint")
     spatial = mode in SPATIAL_MODES
     if spatial and physics != "structural":
         raise ValueError("Spatial residual modes require the structural domain")
@@ -162,6 +164,25 @@ def train(mean, out, source, physics, device, epochs, mode="direct", data=None, 
         torch.testing.assert_close(domain.select(xyz), base[:, :3])
     mu, sigma = tensor(stats["mean"]), tensor(stats["std"])
     label_paths = {case: data / f"{case}-{physics}.npy" for case in conditions}
+    if export_temperature is not None:
+        state = torch.load(cache / "best.pt", map_location=device, weights_only=True)
+        model.load_state_dict(state["model"])
+        model.eval()
+        column = fields.index("Temperature")
+        with torch.no_grad():
+            for case in sorted(conditions):
+                features = torch.cat((base, conditions[case].expand(len(base), -1)), dim=1)
+                local = model(features)[:, column:column+1]*sigma[column]+mu[column]
+                full = parallel.gather_fluid(local, len(xyz))
+                if parallel.primary():
+                    values = full.cpu().numpy()
+                    if not np.isfinite(values).all():
+                        raise ValueError(f"Nonfinite {physics} temperature for {case}")
+                    np.save(export_temperature / f"{case}-{physics}-pred.npy", values)
+        if parallel.primary():
+            write_json(export_temperature / f"{physics}-export.json",
+                       dict(checkpoint=str(cache / "best.pt"), epoch=state["epoch"], ranks=parallel.size()))
+        return
     ref = None
     if mode == "mean-residual":
         ref = tensor(np.load(mean / f"{physics}-mean.npy", mmap_mode="r")[shard])
@@ -422,6 +443,7 @@ def main():
     parser.add_argument("--diagnostic", type=Path)
     parser.add_argument("--fit-pair", type=Path)
     parser.add_argument("--output-pressure", action="store_true")
+    parser.add_argument("--export-temperature", type=Path)
     args = parser.parse_args()
     if args.diagnostic and args.mode == "direct":
         parser.error("--diagnostic requires a residual mode")
@@ -431,7 +453,7 @@ def main():
         with parallel.runtime(args.device) as device:
             train(args.mean, args.out, args.source, args.physics, torch.device(device), args.epochs,
                   args.mode, args.data, diagnostic=args.diagnostic, fit_pair=args.fit_pair,
-                  output_pressure=args.output_pressure)
+                  output_pressure=args.output_pressure, export_temperature=args.export_temperature)
 
 
 if __name__ == "__main__":
