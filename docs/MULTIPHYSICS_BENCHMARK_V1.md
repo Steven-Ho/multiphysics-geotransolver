@@ -156,3 +156,9 @@ GPU 作业独占一个八卡节点，三域均分片，使用 G0 的 Standard �
 
 运行 `bash scripts/submit_geo_pressure_response.sh "$data" "$root" "$probe" ../turbine-surrogate`。data 为含 cases.json 的 geo_cases 逐工况目录。沿用其原生标签和几何邻域缓存。六组分域独立训练，默认每个方法各用 16 卡流体、16 卡传热、8 卡结构。MP_GEO_FLUID_NODES、MP_GEO_THERMAL_NODES 和 MP_GEO_STRUCT_NODES 可调。每个实验验证七工况只有出口背压变化，输入使用相对于训练背压区间归一化的一维背压。
 均值残差使用训练均值作为固定参考，400 轮共 2000 次更新。锚定残差使用 case002 真值参考并令残差等于归一化背压差乘网络输出，400 轮共 1600 次非零更新。残差标准差只从各自训练工况计算。case006 选权重，case007 做测试。报告逐场和相对于 case002 的差场指标及背压插值基线。自动压缩两种方法的报告，若已有逐工况直接预测报告也一并打包。时限及轮数可用 MP_GEO_CASES_TIME 和 MP_GEO_CASES_EPOCHS 配置。
+
+### ORI POD 系数残差
+
+执行 `bash scripts/submit_pod_residual.sh "$data"`。data 为包含 cases.json 及七工况全域逐场标签的 geo_cases 目录。CPU 作业在五个训练工况的公共有限节点上分块累积快照内积，逐变量计算 POD，无需写出完整模态场。
+使用背压区间内的三个内部工况构造留一残差。每折先对其余训练工况重新拟合 POD，再用背压插值预测本折留出工况，将差场投影到最终训练 POD 基底。两端压力工况参与最后的 POD 基底和插值，但不生成外推训练残差。小型单输入 MLP 预测系数修正。case006 相对 case002 的差场平方误差用于选择逐场秩和修正强度，强度候选为 0、0.25、0.5、1。零强度允许回退到 POD。case007 只做评估。
+归档包含逐场和速度向量的绝对场与差场指标及所选配置。使用真值的 oracle_projection 只衡量所选混合模型秩能表达多少，不能用于推理。CPU 作业的 Return archive 日志给出回传路径。

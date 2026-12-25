@@ -121,6 +121,10 @@ case "$1" in
       "$python_bin" -m torch.distributed.run --standalone --nproc-per-node=8 \
       -m mpgeo.benchmark.g0_full_probe "$phase" "$@"
     ;;
+  pod-residual)
+    shift
+    exec "$python_bin" -m mpgeo.benchmark.pod_residual "$@"
+    ;;
   geo-cases-prepare)
     shift
     exec "$python_bin" -m mpgeo.benchmark.geo_cases prepare "$@" --raw "$data_root"
