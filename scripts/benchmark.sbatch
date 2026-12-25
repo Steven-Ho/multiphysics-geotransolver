@@ -138,6 +138,25 @@ case "$1" in
         --master-port="$MASTER_PORT" -m mpgeo.benchmark.geo_cases train "${@:2}"' \
       launcher "$python_bin" "$@"
     ;;
+  geo-pressure-report)
+    out=$2
+    data=$3
+    files=()
+    for mode in mean-residual anchor-residual; do
+      for physics in fluid thermal structural; do
+        files+=("$mode/$physics/training.json")
+      done
+    done
+    direct=()
+    for physics in fluid thermal structural; do
+      if [[ -s "$data/$physics/training.json" ]]; then
+        direct+=("$physics/training.json")
+      fi
+    done
+    tar -czf "$out.tmp" -C "$out" "${files[@]}" -C "$(cd "$data" && pwd)" cases.json "${direct[@]}"
+    mv "$out.tmp" "$out.tar.gz"
+    echo "Return archive: $out.tar.gz"
+    ;;
   geo-cases-report)
     out=$2
     tar -czf "$out.tmp" -C "$out" cases.json \

@@ -151,3 +151,8 @@ GPU 作业独占一个八卡节点，三域均分片，使用 G0 的 Standard �
 在集群运行 `bash scripts/submit_geo_cases.sh "$root" "$probe" ../turbine-surrogate`。CPU 作业沿已有三域全网格核验七工况坐标、边界类别及结构节点顺序，再准备原始逐工况标签。每个域从 seed 42 初始化完整 Base。case001–005 每轮各做一次更新，400 轮共 2000 次更新。case006 的归一化监督损失选权重，最终评分同时报告 case006 与 case007 的全场、相对于 case002 的差场，以及训练均值与背压插值。各域独立训练，无场间信息交换。
 
 默认流体和传热各独占 2 节点 16 卡，结构独占 1 节点 8 卡。使用域分片保留每步一个完整工况。可用 MP_GEO_FLUID_NODES、MP_GEO_THERMAL_NODES、MP_GEO_STRUCT_NODES 修改节点数。MP_GEO_CASES_TIME 控制每组 Slurm 时限，默认三小时。设 MP_GEO_FULL_PROBE_DIR 为完整流体及传热探针目录可复用其邻域缓存。作业每轮存档，第四个参数可指定已有运行目录恢复，需保持域、节点数和轮数一致。自动返回包含 cases.json 和三域 training.json 的压缩包。
+
+### ORI 出口背压响应对照
+
+运行 `bash scripts/submit_geo_pressure_response.sh "$data" "$root" "$probe" ../turbine-surrogate`。data 为含 cases.json 的 geo_cases 逐工况目录。沿用其原生标签和几何邻域缓存。六组分域独立训练，默认每个方法各用 16 卡流体、16 卡传热、8 卡结构。MP_GEO_FLUID_NODES、MP_GEO_THERMAL_NODES 和 MP_GEO_STRUCT_NODES 可调。每个实验验证七工况只有出口背压变化，输入使用相对于训练背压区间归一化的一维背压。
+均值残差使用训练均值作为固定参考，400 轮共 2000 次更新。锚定残差使用 case002 真值参考并令残差等于归一化背压差乘网络输出，400 轮共 1600 次非零更新。残差标准差只从各自训练工况计算。case006 选权重，case007 做测试。报告逐场和相对于 case002 的差场指标及背压插值基线。自动压缩两种方法的报告，若已有逐工况直接预测报告也一并打包。时限及轮数可用 MP_GEO_CASES_TIME 和 MP_GEO_CASES_EPOCHS 配置。

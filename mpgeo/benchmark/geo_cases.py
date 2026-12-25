@@ -82,11 +82,38 @@ def field_metrics(truth, pred, fields, response=False):
     return rows
 
 
-def train(mean, out, source, physics, device, epochs):
-    cache = out / physics
-    cache.mkdir(exist_ok=True)
+def pressure_range(conditions, cases):
+    ordered = sorted(conditions)
+    values = np.array([conditions[case] for case in ordered], dtype=float)
+    fixed = np.delete(values, 2, axis=1)
+    if not np.isfinite(values).all() or not np.allclose(fixed, fixed[0], rtol=1e-7, atol=1e-9):
+        raise ValueError("The response experiment requires all non-backpressure conditions to match")
+    pressures = [float(conditions[case][2]) for case in cases]
+    span = max(pressures) - min(pressures)
+    if span <= 0 or len(set(pressures)) != len(cases):
+        raise ValueError("Training requires distinct backpressures")
+    return min(pressures), span
+
+
+def residual_std(labels, cases, fallback):
+    moments = []
+    for case in cases:
+        values, valid, _ = labels[case]
+        v = torch.where(valid, values, 0).double()
+        moments.append(torch.stack((valid.sum(0), v.sum(0), v.square().sum(0))))
+    count, total, squares = parallel.sum_replicated(torch.stack(moments).sum(0))
+    safe_count = count.clamp_min(1)
+    variance = (squares/safe_count - (total/safe_count).square()).clamp_min(0)
+    scale = variance.sqrt().to(fallback)
+    return torch.where(scale > fallback*1e-7, scale, fallback)
+
+
+def train(mean, out, source, physics, device, epochs, mode="direct", data=None):
+    data = out if data is None else data
+    cache = out / physics if mode == "direct" else out / mode / physics
+    cache.mkdir(exist_ok=True, parents=True)
     os.environ.setdefault("TURBINE_GEO_CACHE_DIR", str((cache / "neighbors").resolve()))
-    meta = json.loads((out / "cases.json").read_text())
+    meta = json.loads((data / "cases.json").read_text())
     spec, stats = meta["schema"], meta["stats"][physics]
 
     def tensor(a):
@@ -99,6 +126,14 @@ def train(mean, out, source, physics, device, epochs):
     base = torch.cat((xyz[shard], roles), dim=1)
     conditions = {name: tensor(c)/xyz.new_tensor(spec["condition_scales"])
                   for name, c in meta["conditions"].items()}
+    cases = [f"case{i:03d}" for i in range(1, 6)]
+    anchor = "case002"
+    pressure_delta = None
+    if mode != "direct":
+        low, span = pressure_range(meta["conditions"], cases)
+        pressures = {case: float(c[2]) for case, c in meta["conditions"].items()}
+        conditions = {case: tensor([(p-low)/span]) for case, p in pressures.items()}
+        pressure_delta = {case: (p-pressures[anchor])/span for case, p in pressures.items()}
     fields = spec["fields"][physics]
     torch.manual_seed(42)
     model = LegacyGeoDomain(base.shape[1]+len(next(iter(conditions.values()))), len(fields),
@@ -112,20 +147,36 @@ def train(mean, out, source, physics, device, epochs):
         domain.full_xyz = xyz
         torch.testing.assert_close(domain.select(xyz), base[:, :3])
     mu, sigma = tensor(stats["mean"]), tensor(stats["std"])
-    label_paths = {case: out / f"{case}-{physics}.npy" for case in conditions}
+    label_paths = {case: data / f"{case}-{physics}.npy" for case in conditions}
+    ref = None
+    if mode == "mean-residual":
+        ref = tensor(np.load(mean / f"{physics}-mean.npy", mmap_mode="r")[shard])
+    elif mode == "anchor-residual":
+        ref = tensor(np.load(label_paths[anchor], mmap_mode="r")[shard])
+        cases.remove(anchor)
     labels = {}
     for case, path in label_paths.items():
         y = tensor(np.load(path, mmap_mode="r")[shard])
-        valid = torch.isfinite(y)
-        labels[case] = (torch.where(valid, (y-mu)/sigma, 0), valid,
-                        tensor(meta["counts"][case][physics]))
+        if ref is None:
+            valid = torch.isfinite(y)
+            labels[case] = (torch.where(valid, (y-mu)/sigma, 0), valid,
+                            tensor(meta["counts"][case][physics]))
+        else:
+            valid = torch.isfinite(y) & torch.isfinite(ref)
+            labels[case] = (torch.where(valid, y-ref, 0), valid,
+                            parallel.sum_replicated(valid.sum(0)).to(xyz))
+    if ref is not None:
+        sigma = residual_std(labels, cases, sigma)
+        labels = {case: (y/sigma, valid, count) for case, (y, valid, count) in labels.items()}
     optimizer = torch.optim.AdamW(model.parameters(), lr=.001, weight_decay=.0001)
-    cases = [f"case{i:03d}" for i in range(1, 6)]
     total_steps = epochs * len(cases)
     warmup = min(100, max(1, total_steps//20))
 
     def predict(case):
-        return model(torch.cat((base, conditions[case].expand(len(base), -1)), dim=1))
+        if mode == "anchor-residual" and case == anchor:
+            return torch.zeros_like(labels[case][0])
+        prediction = model(torch.cat((base, conditions[case].expand(len(base), -1)), dim=1))
+        return prediction*pressure_delta[case] if mode == "anchor-residual" else prediction
 
     def loss_for(case, pred):
         target, valid, count = labels[case]
@@ -142,6 +193,8 @@ def train(mean, out, source, physics, device, epochs):
     history = []
     start_epoch = 0
     settings = dict(physics=physics, ranks=parallel.size(), epochs=epochs)
+    if mode != "direct":
+        settings.update(mode=mode, train_cases=cases, residual_scale=sigma.tolist())
     prepared_checkpoint = cache / "last.pt"
     if prepared_checkpoint.exists():
         state = torch.load(prepared_checkpoint, map_location=device, weights_only=True)
@@ -196,8 +249,9 @@ def train(mean, out, source, physics, device, epochs):
     predictions = {}
     with torch.no_grad():
         for case in ("case002", "case006", "case007"):
-            local = predict(case)*sigma+mu
-            if not torch.isfinite(local).all():
+            local = predict(case)*sigma+(mu if ref is None else ref)
+            defined = torch.ones_like(local, dtype=torch.bool) if ref is None else torch.isfinite(ref)
+            if not torch.isfinite(local[defined]).all():
                 raise ValueError(f"Nonfinite {case} prediction")
             full = parallel.gather_fluid(local, len(xyz))
             if parallel.primary():
@@ -208,7 +262,7 @@ def train(mean, out, source, physics, device, epochs):
     truth = {case: np.load(path, mmap_mode="r") for case, path in label_paths.items()}
     avg = np.load(mean / f"{physics}-mean.npy", mmap_mode="r")
     pressures = {case: meta["conditions"][case][2] for case in conditions}
-    sorted_cases = sorted(cases, key=pressures.__getitem__)
+    sorted_cases = sorted((f"case{i:03d}" for i in range(1, 6)), key=pressures.__getitem__)
 
     def interpolate(case):
         pressure = pressures[case]
@@ -242,13 +296,16 @@ def main():
     parser.add_argument("--source", type=Path)
     parser.add_argument("--physics", choices=DOMAINS)
     parser.add_argument("--epochs", type=int, default=400)
+    parser.add_argument("--mode", choices=("direct", "mean-residual", "anchor-residual"), default="direct")
+    parser.add_argument("--data", type=Path)
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
     if args.phase == "prepare":
         prepare(args.root, args.mean, args.out, args.raw)
     else:
         with parallel.runtime(args.device) as device:
-            train(args.mean, args.out, args.source, args.physics, torch.device(device), args.epochs)
+            train(args.mean, args.out, args.source, args.physics, torch.device(device), args.epochs,
+                  args.mode, args.data)
 
 
 if __name__ == "__main__":
