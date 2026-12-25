@@ -111,6 +111,14 @@ def residual_std(labels, cases, fallback):
 SPATIAL_MODES = ("pod-spatial", "linear-spatial")
 
 
+def temperature_export_complete(path, nodes):
+    try:
+        values = np.load(path, mmap_mode="r", allow_pickle=False)
+        return values.shape == (nodes, 1) and values.dtype == np.float32 and np.isfinite(values).all()
+    except (OSError, ValueError, EOFError):
+        return False
+
+
 def train(mean, out, source, physics, device, epochs, mode="direct", data=None, *, diagnostic=None, fit_pair=None, output_pressure=False, export_temperature=None):
     if export_temperature is not None and (mode != "direct" or physics not in ("fluid", "thermal")):
         raise ValueError("Temperature export expects a direct fluid or thermal checkpoint")
@@ -169,8 +177,24 @@ def train(mean, out, source, physics, device, epochs, mode="direct", data=None, 
         model.load_state_dict(state["model"])
         model.eval()
         column = fields.index("Temperature")
+        if parallel.primary():
+            print(f"Exporting {physics} temperatures using {parallel.size()} ranks", flush=True)
         with torch.no_grad():
             for case in sorted(conditions):
+                path = export_temperature / f"{case}-{physics}-pred.npy"
+                complete = torch.tensor(
+                    [parallel.primary() and temperature_export_complete(path, len(xyz))],
+                    device=device, dtype=torch.int32,
+                )
+                if parallel.active():
+                    dist.broadcast(complete, src=0)
+                if complete.item():
+                    if parallel.primary():
+                        print(f"{physics} {case}: reusing existing export", flush=True)
+                    continue
+                started = perf_counter()
+                if parallel.primary():
+                    print(f"{physics} {case}: inference started", flush=True)
                 features = torch.cat((base, conditions[case].expand(len(base), -1)), dim=1)
                 local = model(features)[:, column:column+1]*sigma[column]+mu[column]
                 full = parallel.gather_fluid(local, len(xyz))
@@ -178,7 +202,11 @@ def train(mean, out, source, physics, device, epochs, mode="direct", data=None, 
                     values = full.cpu().numpy()
                     if not np.isfinite(values).all():
                         raise ValueError(f"Nonfinite {physics} temperature for {case}")
-                    np.save(export_temperature / f"{case}-{physics}-pred.npy", values)
+                    tmp = path.with_suffix(".tmp")
+                    with tmp.open("wb") as file:
+                        np.save(file, values)
+                    tmp.replace(path)
+                    print(f"{physics} {case}: saved in {perf_counter()-started:.1f} s", flush=True)
         if parallel.primary():
             write_json(export_temperature / f"{physics}-export.json",
                        dict(checkpoint=str(cache / "best.pt"), epoch=state["epoch"], ranks=parallel.size()))
