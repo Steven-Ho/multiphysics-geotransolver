@@ -111,12 +111,20 @@ def residual_std(labels, cases, fallback):
 SPATIAL_MODES = ("pod-spatial", "linear-spatial")
 
 
-def train(mean, out, source, physics, device, epochs, mode="direct", data=None):
+def train(mean, out, source, physics, device, epochs, mode="direct", data=None, *, diagnostic=None, fit_pair=None, output_pressure=False):
     spatial = mode in SPATIAL_MODES
     if spatial and physics != "structural":
         raise ValueError("Spatial residual modes require the structural domain")
     data = out if data is None else data
     cache = out / physics if mode == "direct" else out / mode / physics
+    if (fit_pair or output_pressure) and not spatial:
+        raise ValueError("The two-case fit requires a structural spatial residual mode")
+    if output_pressure and not fit_pair:
+        raise ValueError("Output pressure conditioning requires a two-case fit directory")
+    if diagnostic and fit_pair:
+        cache = fit_pair / ("output-pressure" if output_pressure else "global-token")
+    if fit_pair and not diagnostic:
+        raise ValueError("Provide --diagnostic for the two-case fit report")
     cache.mkdir(exist_ok=True, parents=True)
     os.environ.setdefault("TURBINE_GEO_CACHE_DIR", str((cache / "neighbors").resolve()))
     meta = json.loads((data / "cases.json").read_text())
@@ -142,7 +150,7 @@ def train(mean, out, source, physics, device, epochs, mode="direct", data=None):
         pressure_delta = {case: (p-pressures[anchor])/span for case, p in pressures.items()}
     fields = spec["fields"][physics]
     torch.manual_seed(42)
-    model = LegacyGeoDomain(base.shape[1]+len(next(iter(conditions.values()))), len(fields),
+    model = LegacyGeoDomain(base.shape[1]+len(next(iter(conditions.values()))), len(fields)*(2 if output_pressure else 1),
                             root=source, global_dim=len(next(iter(conditions.values()))),
                             width=128, heads=8, slices=64, depth=4).to(device)
     for module in model.modules():
@@ -163,6 +171,8 @@ def train(mean, out, source, physics, device, epochs, mode="direct", data=None):
     spatial_refs = {}
     if spatial:
         cases = json.loads((out / "spatial.json").read_text())["train_cases"]
+        if fit_pair:
+            cases = [cases[0], cases[-1]]
         for name in [*(f"loo-{case}" for case in cases), anchor, "case006", "case007"]:
             spatial_refs[name] = tensor(np.load(out / mode / f"{name}.npy", mmap_mode="r")[shard])
     labels = {}
@@ -186,16 +196,64 @@ def train(mean, out, source, physics, device, epochs, mode="direct", data=None):
     total_steps = epochs * len(cases)
     warmup = min(100, max(1, total_steps//20))
 
-    def predict(case):
+    def raw_prediction(condition_case):
+        condition = conditions[condition_case]
+        result = model(torch.cat((base, condition.expand(len(base), -1)), dim=1))
+        if output_pressure:
+            offset, slope = result.chunk(2, dim=-1)
+            return offset + (2*condition[0]-1)*slope
+        return result
+
+    def predict(case, condition_case=None):
         if mode == "anchor-residual" and case == anchor:
             return torch.zeros_like(labels[case][0])
-        prediction = model(torch.cat((base, conditions[case].expand(len(base), -1)), dim=1))
+        prediction = raw_prediction(case if condition_case is None else condition_case)
         return prediction*pressure_delta[case] if mode == "anchor-residual" else prediction
+
+    @torch.no_grad()
+    def diagnostics():
+        model.eval()
+        rows = {}
+        for case in cases:
+            target, valid, _ = labels[case]
+
+            def gather(value):
+                full = parallel.gather_fluid(torch.where(valid, value, torch.nan), len(xyz))
+                return full.cpu().numpy() if parallel.primary() else None
+
+            expected = gather(target*sigma)
+            inputs = {}
+            for condition_case in cases:
+                residual_prediction = gather(predict(case, condition_case)*sigma)
+                raw = gather(raw_prediction(condition_case)*sigma) if mode == "anchor-residual" else None
+                if parallel.primary():
+                    inputs[condition_case] = (residual_prediction, raw)
+            if parallel.primary():
+                correct, raw_correct = inputs[case]
+                rows[case] = {}
+                for condition_case, (prediction, raw) in inputs.items():
+                    entry = dict(residual_fit=field_metrics(expected, prediction, fields, True),
+                                 change_from_correct=field_metrics(expected, expected+(prediction-correct), fields))
+                    if raw is not None:
+                        entry["before_anchor_multiplier"] = field_metrics(
+                            expected/pressure_delta[case], raw, fields, True)
+                    rows[case][condition_case] = entry
+        return rows
 
     def loss_for(case, pred):
         target, valid, count = labels[case]
         normal = count > 0
         return (torch.where(valid, pred-target, 0).square().sum(0)[normal]/count[normal]).mean()
+
+    if diagnostic and not fit_pair:
+        reports = {}
+        for name in ("best", "last"):
+            state = torch.load(cache / f"{name}.pt", map_location=device, weights_only=True)
+            model.load_state_dict(state["model"])
+            reports[name] = dict(epoch=state["epoch"], cases=diagnostics())
+        if parallel.primary():
+            write_json(diagnostic, dict(mode=mode, reports=reports))
+        return
 
     if spatial:
         val_truth = tensor(np.load(label_paths["case006"], mmap_mode="r")[shard])
@@ -233,6 +291,8 @@ def train(mean, out, source, physics, device, epochs, mode="direct", data=None):
     settings = dict(physics=physics, ranks=parallel.size(), epochs=epochs)
     if mode != "direct":
         settings.update(mode=mode, train_cases=cases, residual_scale=sigma.tolist())
+    if fit_pair:
+        settings["output_pressure"] = output_pressure
     prepared_checkpoint = cache / "last.pt"
     if prepared_checkpoint.exists():
         state = torch.load(prepared_checkpoint, map_location=device, weights_only=True)
@@ -286,6 +346,17 @@ def train(mean, out, source, physics, device, epochs, mode="direct", data=None):
     best_state = torch.load(cache / "best.pt", map_location=device, weights_only=True)
     model.load_state_dict(best_state["model"])
     model.eval()
+    if fit_pair:
+        best_diagnostics = diagnostics()
+        last_state = torch.load(cache / "last.pt", map_location=device, weights_only=True)
+        model.load_state_dict(last_state["model"])
+        last_diagnostics = diagnostics()
+        del last_state
+        model.load_state_dict(best_state["model"])
+        if parallel.primary():
+            write_json(diagnostic, dict(mode=mode, output_pressure=output_pressure,
+                                       best=dict(epoch=best_state["epoch"], cases=best_diagnostics),
+                                       last=dict(epoch=epochs, cases=last_diagnostics)))
 
     predictions = {}
     with torch.no_grad():
@@ -348,13 +419,19 @@ def main():
     parser.add_argument("--mode", choices=("direct", "mean-residual", "anchor-residual", *SPATIAL_MODES), default="direct")
     parser.add_argument("--data", type=Path)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--diagnostic", type=Path)
+    parser.add_argument("--fit-pair", type=Path)
+    parser.add_argument("--output-pressure", action="store_true")
     args = parser.parse_args()
+    if args.diagnostic and args.mode == "direct":
+        parser.error("--diagnostic requires a residual mode")
     if args.phase == "prepare":
         prepare(args.root, args.mean, args.out, args.raw)
     else:
         with parallel.runtime(args.device) as device:
             train(args.mean, args.out, args.source, args.physics, torch.device(device), args.epochs,
-                  args.mode, args.data)
+                  args.mode, args.data, diagnostic=args.diagnostic, fit_pair=args.fit_pair,
+                  output_pressure=args.output_pressure)
 
 
 if __name__ == "__main__":

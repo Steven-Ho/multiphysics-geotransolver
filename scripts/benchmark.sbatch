@@ -133,6 +133,14 @@ case "$1" in
     shift
     exec "$python_bin" -m mpgeo.benchmark.geo_spatial "$@"
     ;;
+  geo-condition-report)
+    out=$2
+    tar -czf "$out.tmp" -C "$out" pod-spatial.json linear-spatial.json \
+      mean-residual.json anchor-residual.json global-token.json output-pressure.json \
+      global-token/training.json output-pressure/training.json
+    mv "$out.tmp" "$out.tar.gz"
+    echo "Return archive: $out.tar.gz"
+    ;;
   geo-spatial-report)
     out=$2
     tar -czf "$out.tmp" -C "$out" spatial.json \
